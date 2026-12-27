@@ -54,7 +54,7 @@ farfold status
 - On a full disk, the oldest old versions go before their 30 days.
 - A normal save does not wait for the disk of the server. It is there about 5 seconds later. `fsync` waits.
 - Locks between computers do not exist. Links, owners and permissions of Linux do not exist, only `chmod +x`.
-- The kernel keeps all paths in the folder (`openat2`). Links, pipes, sockets and devices are not shown.
+- The kernel keeps all paths in the folder (`openat2`). All that depends on the system is in `src/disk`. Links, pipes, sockets and devices are not shown.
 - Each file has a version. A read names the version that it wants. A save compares it too.
 - A change on the sharing computer shows after about 1 to 2 seconds.
 - Do not run `serve` with the systemd options `DynamicUser` or `RestrictSUIDSGID`: they block `openat2`, and then every request fails.

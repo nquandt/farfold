@@ -6,6 +6,8 @@ mod service;
 #[cfg(target_os = "linux")]
 mod change;
 #[cfg(target_os = "linux")]
+mod disk;
+#[cfg(target_os = "linux")]
 mod feed;
 #[cfg(target_os = "linux")]
 mod link;

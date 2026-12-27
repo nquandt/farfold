@@ -108,7 +108,7 @@ pub fn share(dir: &Dir, folder: &Path, name: Option<String>, days: Option<u32>, 
     crate::server::Share::new(&folder, None)?;
     let name = name.unwrap_or_else(|| folder.file_name().unwrap_or_default().to_string_lossy().to_lowercase());
     state::good_name(&name).context("give the share a name with --name")?;
-    let disk = crate::server::disk_of(&folder);
+    let disk = crate::disk::disk_of(&folder);
     dir.change_server(|s| {
         let old = s.shares.get(&name);
         if let Some(old) = old.filter(|o| o.folder != folder) {

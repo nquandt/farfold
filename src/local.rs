@@ -880,8 +880,11 @@ impl Local {
     pub fn swap_stage(&self, n: i64, copy: Id) -> Result<(), Fault> {
         let q = &mut *self.q.lock().unwrap();
         let Some((_, Job::Put(mut p))) = q.jobs.iter().find(|j| j.0 == n).cloned() else { return Ok(()) };
-        p.stage = copy;
-        self.change(q, vec![], vec![Step::Replace(n, Job::Put(p))])
+        let old = std::mem::replace(&mut p.stage, copy);
+        self.change(q, vec![], vec![Step::Replace(n, Job::Put(p))])?;
+        // The program can have closed the file since the copy. Then nobody else throws it away.
+        self.discard(q, &old);
+        Ok(())
     }
     pub fn is_live(&self, stage: &Id) -> bool {
         self.q.lock().unwrap().live.contains(stage)
@@ -955,6 +958,25 @@ mod tests {
     }
     fn dir(name: &str) -> Entry {
         Entry { name: name.into(), attr: Attr { kind: Kind::Dir, ..file("", 0).attr } }
+    }
+    #[test]
+    fn a_file_that_closes_during_its_copy_leaves_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let l = local(t.path());
+        l.save_list("", &Arc::new(vec![]), l.age());
+        let (id, copy) = ([1; 16], [2; 16]);
+        let s = Stage::new(&l.stage_path(&id), &l.shelf, 0).unwrap();
+        s.sync().unwrap();
+        l.create("f", false, id).unwrap();
+        let n = l.next()[0].0;
+        assert!(l.is_live(&id));
+        s.copy_to(&l.stage_path(&copy)).unwrap();
+        // The program closes the file now, before the job gets the copy.
+        l.leave_stage(&id);
+        l.swap_stage(n, copy).unwrap();
+        assert!(l.stage_path(&copy).exists() && !l.stage_path(&id).exists());
+        l.done(n, None).unwrap();
+        assert!(!l.stage_path(&copy).exists());
     }
     fn jobs(l: &Local) -> Vec<Job> {
         l.q.lock().unwrap().jobs.iter().map(|j| j.1.clone()).collect()

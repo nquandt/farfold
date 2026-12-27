@@ -6,16 +6,12 @@
 //!
 //! Two cases change a file in its place: a large file that a program changes in the middle
 //! (a copy would take too long), and a file that stays open after the program saved it.
+use crate::disk::{File, Folder, How, Meta};
 use crate::link::{Pool, pool};
 use crate::proto::*;
-use crate::server::{Answer, OWN, Share, attr, fault, version};
+use crate::server::{Answer, OWN, Share, attr, version};
 use crate::state::now;
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, Stat, Timespec, Timestamps, UTIME_OMIT};
-use rustix::io::Errno;
 use std::collections::{BTreeSet, HashMap};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
-use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,8 +23,6 @@ const AWAY: Duration = Duration::from_secs(600);
 /// A program that saves often makes one old version in this time (seconds).
 const OFTEN: u64 = 600;
 const MAX_OPEN: usize = 4096;
-const FILE: Mode = Mode::from_raw_mode(0o666);
-const DIR: Mode = Mode::from_raw_mode(0o777);
 
 /// Who asks. The name is in the names of double files.
 #[derive(Clone, Default, PartialEq)]
@@ -59,9 +53,9 @@ pub struct Last {
 
 /// The identity of the content. `ctime` is not in it: a move changes that.
 #[derive(Clone, Copy, PartialEq)]
-struct Same(u64, i64, i64, i64);
-fn same(s: &Stat) -> Same {
-    Same(s.st_ino as u64, s.st_size as i64, s.st_mtime as i64, s.st_mtime_nsec as i64)
+struct Same(u64, u64, i64, i64);
+fn same(s: &Meta) -> Same {
+    Same(s.id, s.size, s.mtime.0, s.mtime.1)
 }
 
 struct Open {
@@ -85,7 +79,7 @@ enum State {
 
 struct Content {
     state: State,
-    fd: Option<OwnedFd>,
+    fd: Option<File>,
     /// The file on which the change is based.
     base: Same,
     /// The client made the file. Nobody else has seen content in it.
@@ -121,84 +115,6 @@ pub fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
-fn is_file(s: &Stat) -> bool {
-    FileType::from_raw_mode(s.st_mode) == FileType::RegularFile
-}
-
-pub fn write_all(fd: &OwnedFd, mut data: &[u8], mut at: u64) -> Answer<()> {
-    while !data.is_empty() {
-        match rustix::io::pwrite(fd, data, at) {
-            Ok(0) => return Err(Fault::Full),
-            Ok(n) => {
-                data = &data[n..];
-                at += n as u64;
-            }
-            Err(Errno::INTR) => {}
-            Err(e) => return Err(fault(e)),
-        }
-    }
-    Ok(())
-}
-
-pub fn read_all(fd: &OwnedFd, at: u64, len: usize) -> Answer<Vec<u8>> {
-    let mut buf = vec![0; len];
-    let mut done = 0;
-    while done < len {
-        match rustix::io::pread(fd, &mut buf[done..], at + done as u64) {
-            Ok(0) => break,
-            Ok(n) => done += n,
-            Err(Errno::INTR) => {}
-            Err(e) => return Err(fault(e)),
-        }
-    }
-    buf.truncate(done);
-    Ok(buf)
-}
-
-fn copy(from: &OwnedFd, to: &OwnedFd) -> Answer<()> {
-    let mut at = 0;
-    loop {
-        let d = read_all(from, at, 1 << 20)?;
-        if d.is_empty() {
-            return Ok(());
-        }
-        write_all(to, &d, at)?;
-        at += d.len() as u64;
-    }
-}
-
-fn times(mtime: i64) -> Timestamps {
-    Timestamps {
-        last_access: Timespec { tv_sec: 0, tv_nsec: UTIME_OMIT },
-        last_modification: Timespec {
-            tv_sec: mtime.div_euclid(1_000_000_000),
-            tv_nsec: mtime.rem_euclid(1_000_000_000) as _,
-        },
-    }
-}
-
-/// A move that never replaces. Not all disks have that, for example ZeroFS.
-pub fn place(from: &impl AsFd, a: &str, to: &impl AsFd, b: &str, dir: bool) -> rustix::io::Result<()> {
-    match rustix::fs::renameat_with(from, a, to, b, RenameFlags::NOREPLACE) {
-        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
-        r => return r,
-    }
-    if !dir {
-        // A link fails if the name exists.
-        match rustix::fs::linkat(from, a, to, b, AtFlags::empty()) {
-            Ok(()) => return rustix::fs::unlinkat(from, a, AtFlags::empty()),
-            // The file belongs to another user, or the disk has no links. Look first, then move.
-            Err(Errno::PERM | Errno::OPNOTSUPP | Errno::MLINK) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    match rustix::fs::statat(to, b, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => Err(Errno::EXIST),
-        Err(Errno::NOENT) => rustix::fs::renameat(from, a, to, b),
-        Err(e) => Err(e),
-    }
-}
-
 /// The lock of the names of a share. See the order of the locks at `Changes`.
 pub fn name_locks(s: &Share) -> Names<'_> {
     s.changes.names.lock().unwrap()
@@ -206,9 +122,9 @@ pub fn name_locks(s: &Share) -> Names<'_> {
 pub type Names<'a> = std::sync::MutexGuard<'a, HashMap<String, Last>>;
 
 /// The small picture of a file goes to another share too, or moves there.
-pub fn copy_small(from: &OwnedFd, to: &OwnedFd, s: &Stat, take: bool) {
+pub fn copy_small(from: &Folder, to: &Folder, s: &Meta, take: bool) {
     let k = crate::small::key(s);
-    let _ = if take { rustix::fs::renameat(from, &k, to, &k) } else { rustix::fs::linkat(from, &k, to, &k, AtFlags::empty()) };
+    let _ = if take { from.rename(&k, to, &k) } else { from.link(&k, to, &k) };
 }
 
 impl Share {
@@ -230,27 +146,17 @@ impl Share {
     }
 
     /// The folder of a path, and the last name.
-    pub fn parent<'a>(&self, path: &'a str) -> Answer<(OwnedFd, &'a str)> {
+    pub fn parent<'a>(&self, path: &'a str) -> Answer<(Folder, &'a str)> {
         if path.is_empty() || !good_path(path) || path.split('/').next() == Some(OWN) {
             return Err(Fault::AccessDenied);
         }
         let (dir, name) = split(path);
-        Ok((self.open(dir, OFlags::RDONLY | OFlags::DIRECTORY)?, name))
+        Ok((self.folder(dir)?, name))
     }
 
     /// One of our own folders: `new` or `old`.
-    pub fn own(&self, name: &str) -> Answer<OwnedFd> {
-        let root = self.root();
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let private = Mode::from_raw_mode(0o700);
-        let make = |at: &OwnedFd, n: &str| {
-            match rustix::fs::mkdirat(at, n, private) {
-                Ok(()) | Err(Errno::EXIST) => {}
-                Err(e) => return Err(fault(e)),
-            }
-            rustix::fs::openat(at, n, flags, Mode::empty()).map_err(fault)
-        };
-        make(&make(&root, OWN)?, name)
+    pub fn own(&self, name: &str) -> Answer<Folder> {
+        self.root().private(OWN)?.private(name)
     }
 
     fn get(&self, who: &Caller, id: Id) -> Answer<Arc<Open>> {
@@ -279,9 +185,9 @@ impl Share {
                 if c.first_time(seq) {
                     c.dirty = true;
                     let fd = c.fd.as_ref().unwrap();
-                    let mut r = write_all(fd, data, offset);
+                    let mut r = fd.write_all(data, offset);
                     if r == Err(Fault::Full) && self.make_room(&self.changes.names.lock().unwrap())? {
-                        r = write_all(fd, data, offset);
+                        r = fd.write_all(data, offset);
                     }
                     r?;
                 }
@@ -293,7 +199,7 @@ impl Share {
                 self.prepare(&o, &mut c, id, size == 0)?;
                 if c.first_time(seq) {
                     c.dirty = true;
-                    rustix::fs::ftruncate(c.fd.as_ref().unwrap(), size).map_err(fault)?;
+                    c.fd.as_ref().unwrap().resize(size)?;
                 }
                 Ok(Response::Done)
             }
@@ -326,22 +232,22 @@ impl Share {
                 let _names = self.changes.names.lock().unwrap();
                 let path = self.real(&path)?;
                 let (dir, name) = self.parent(&path)?;
-                self.in_dir(split(&path).0, &dir, Some(name), None, || rustix::fs::mkdirat(&dir, name, DIR).map_err(fault))?;
+                self.in_dir(split(&path).0, &dir, Some(name), None, || dir.make(name))?;
                 self.stat(&path).map(Response::Attr)
             }),
             Request::Rename { op, from, to, replace } => self.once(who, op, || self.rename(who, &from, &to, replace)),
             Request::Remove { op, path, dir, version, mine } => self.once(who, op, || self.remove(who, &path, dir, version, &mine)),
             Request::Set { path, mtime, exec } => {
-                let fd = self.open(&path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW)?;
-                let s = rustix::fs::fstat(&fd).map_err(fault)?;
+                let fd = self.file(&path)?;
+                let s = fd.meta()?;
                 attr(&s).ok_or(Fault::AccessDenied)?;
                 if let Some(x) = exec
-                    && is_file(&s)
+                    && s.is_file()
                 {
-                    rustix::fs::fchmod(&fd, with_exec(s.st_mode, x)).map_err(fault)?;
+                    fd.set_rights(&s, Some(x))?;
                 }
                 if let Some(t) = mtime {
-                    rustix::fs::futimens(&fd, &times(t)).map_err(fault)?;
+                    fd.set_time(t)?;
                 }
                 if let Some(g) = self.real(&path).ok().and_then(|p| self.group(&p)) {
                     self.tell_places(&g);
@@ -386,14 +292,12 @@ impl Share {
         let path = self.real(&path)?;
         let (dir, name) = self.parent(&path)?;
         if new {
-            let f = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let fd = self.in_dir(split(&path).0, &dir, Some(name), None, || rustix::fs::openat(&dir, name, f, FILE).map_err(fault))?;
+            let fd = self.in_dir(split(&path).0, &dir, Some(name), None, || dir.file(name, How::New))?;
             if exec {
-                let s = rustix::fs::fstat(&fd).map_err(fault)?;
-                rustix::fs::fchmod(&fd, with_exec(s.st_mode, true)).map_err(fault)?;
+                fd.set_rights(&fd.meta()?, Some(true))?;
             }
         }
-        let s = rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
+        let s = dir.meta(name)?;
         let a = attr(&s).ok_or(Fault::AccessDenied)?;
         if a.kind == Kind::Dir {
             return Err(Fault::IsADirectory);
@@ -434,31 +338,29 @@ impl Share {
         }
         let path = self.real(path)?;
         let (dir, name) = self.parent(&path)?;
-        let old = match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        let old = match dir.meta(name) {
             Ok(s) => Some(s),
-            Err(Errno::NOENT) => None,
-            Err(e) => return Err(fault(e)),
+            Err(Fault::NotFound) => None,
+            Err(e) => return Err(e),
         };
         if let Some(s) = &old
-            && s.st_size != 0
+            && s.size != 0
             && !self.knows(who, s, base, mine)
         {
             log!("{}: {path} is not the file that {} knows: it has {:?}, and that computer knows {mine:?}", self.name, who.name, attr(s).map(|a| (a.size, a.mtime)));
         }
         let new = self.own("new")?;
         // What is left of a try before the server started again.
-        let _ = rustix::fs::unlinkat(&new, hex(&id), AtFlags::empty());
-        let f = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(&new, hex(&id), f, FILE).map_err(fault)?;
-        let mode = old.filter(is_file).map_or(rustix::fs::fstat(&fd).map_err(fault)?.st_mode, |s| s.st_mode);
-        rustix::fs::fchmod(&fd, with_exec(mode, exec)).map_err(fault)?;
+        let _ = new.remove(&hex(&id));
+        let fd = new.file(&hex(&id), How::New)?;
+        fd.set_rights(&old.filter(|s| s.is_file()).unwrap_or(fd.meta()?), Some(exec))?;
         // No file has this one.
-        let never = Same(u64::MAX, -1, -1, -1);
+        let never = Same(u64::MAX, u64::MAX, -1, -1);
         let content = Content {
             state: State::Hidden,
             fd: Some(fd),
             // An empty file has nothing to lose.
-            base: old.filter(|s| s.st_size == 0 || self.knows(who, s, base, mine)).map_or(never, |s| same(&s)),
+            base: old.filter(|s| s.size == 0 || self.knows(who, s, base, mine)).map_or(never, |s| same(&s)),
             new: false,
             brought: true,
             dirty: true,
@@ -479,33 +381,32 @@ impl Share {
 
     /// This computer writes into the file itself. If the server stops now, the time of the file says
     /// nothing, and this computer must not find "another" change when it comes back. So it is on the disk.
-    fn mark(&self, who: &Caller, s: &Stat) {
+    fn mark(&self, who: &Caller, s: &Meta) {
         let r = (|| {
             let at = self.own("open")?;
-            let f = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let fd = rustix::fs::openat(&at, s.st_ino.to_string(), f, FILE).map_err(fault)?;
-            rustix::io::write(&fd, &who.key).map_err(fault)
+            let fd = at.file(&s.id.to_string(), How::Empty)?;
+            fd.write_all(&who.key, 0)
         })();
         // Without it, the worst is a second copy of the file.
         if let Err(e) = r {
             log!("{}: cannot remember who writes: {e}", self.name);
         }
     }
-    fn unmark(&self, s: &Stat) {
+    fn unmark(&self, s: &Meta) {
         if let Ok(at) = self.own("open") {
-            let _ = rustix::fs::unlinkat(&at, s.st_ino.to_string(), AtFlags::empty());
+            let _ = at.remove(&s.id.to_string());
         }
     }
     /// True if `who` was the last one that wrote into it, and it was not finished.
-    fn is_marked(&self, who: &Caller, s: &Stat) -> bool {
+    fn is_marked(&self, who: &Caller, s: &Meta) -> bool {
         let read = || {
-            let fd = rustix::fs::openat(&self.own("open").ok()?, s.st_ino.to_string(), OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).ok()?;
-            read_all(&fd, 0, 32).ok()
+            let fd = self.own("open").ok()?.file(&s.id.to_string(), How::Read).ok()?;
+            fd.read_all(0, 32).ok()
         };
-        is_file(s) && read().is_some_and(|k| k == who.key)
+        s.is_file() && read().is_some_and(|k| k == who.key)
     }
     /// The file is what this computer thinks, or one of its own saves without an answer.
-    fn knows(&self, who: &Caller, s: &Stat, base: Option<FileVersion>, mine: &[(u64, i64)]) -> bool {
+    fn knows(&self, who: &Caller, s: &Meta, base: Option<FileVersion>, mine: &[(u64, i64)]) -> bool {
         base == Some(version(s)) || attr(s).is_some_and(|a| mine.contains(&(a.size, a.mtime))) || self.is_marked(who, s)
     }
 
@@ -513,16 +414,15 @@ impl Share {
     fn prepare(&self, o: &Open, c: &mut Content, id: Id, empty: bool) -> Answer<()> {
         if let Some(fd) = &c.fd {
             if matches!(c.state, State::Direct) && !c.dirty {
-                self.mark(&o.owner, &rustix::fs::fstat(fd).map_err(fault)?);
+                self.mark(&o.owner, &fd.meta()?);
             }
             return Ok(());
         }
         let path = o.path.lock().unwrap().clone();
         let (dir, name) = self.parent(&path)?;
-        let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let old = rustix::fs::openat(&dir, name, flags, Mode::empty()).map_err(fault)?;
-        let s = rustix::fs::fstat(&old).map_err(fault)?;
-        if !is_file(&s) {
+        let old = dir.file(name, How::Change)?;
+        let s = old.meta()?;
+        if !s.is_file() {
             return Err(Fault::AccessDenied);
         }
         // From here, the change is based on this content.
@@ -530,22 +430,21 @@ impl Share {
             if !c.new && same(&s) != c.base {
                 return Err(Fault::Stale);
             }
-            if s.st_size as u64 > COPY_MAX {
+            if s.size > COPY_MAX {
                 self.mark(&o.owner, &s);
                 c.fd = Some(old);
                 c.state = State::Direct;
                 return Ok(());
             }
         }
-        let f = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let new = self.own("new")?;
-        let fd = rustix::fs::openat(&new, hex(&id), f, FILE).map_err(fault)?;
+        let fd = new.file(&hex(&id), How::New)?;
         let ready = (|| {
-            rustix::fs::fchmod(&fd, Mode::from_raw_mode(s.st_mode & 0o777)).map_err(fault)?;
-            if empty { Ok(()) } else { copy(&old, &fd) }
+            fd.set_rights(&s, None)?;
+            if empty { Ok(()) } else { old.copy_to(&fd) }
         })();
         if let Err(e) = ready {
-            let _ = rustix::fs::unlinkat(&new, hex(&id), AtFlags::empty());
+            let _ = new.remove(&hex(&id));
             return Err(e);
         }
         c.fd = Some(fd);
@@ -560,29 +459,29 @@ impl Share {
         let o = self.get(who, id)?;
         let c = o.file.lock().unwrap();
         if let Some(fd) = &c.fd {
-            return read_all(fd, offset, len as usize);
+            return fd.read_all(offset, len as usize);
         }
         let path = o.path.lock().unwrap().clone();
-        let fd = self.open(&path, OFlags::RDONLY | OFlags::NONBLOCK)?;
-        read_all(&fd, offset, len as usize)
+        let fd = self.file(&path)?;
+        fd.read_all(offset, len as usize)
     }
 
     fn save(&self, o: &Open, c: &mut Content, id: Id, disk: bool) -> Answer<Response> {
         let mut other = None;
         if let Some(fd) = &c.fd {
             if let Some(t) = c.mtime.take() {
-                rustix::fs::futimens(fd, &times(t)).map_err(fault)?;
+                fd.set_time(t)?;
                 c.dirty = true;
             }
             if disk {
-                rustix::fs::fsync(fd).map_err(fault)?;
+                fd.sync()?;
             }
             if c.dirty && !o.gone.load(Ordering::Relaxed) {
                 match c.state {
                     State::Hidden => other = self.publish(o, c, &hex(&id))?,
                     State::Direct => {
                         other = self.check_direct(o, c, id)?;
-                        self.unmark(&rustix::fs::fstat(c.fd.as_ref().unwrap()).map_err(fault)?);
+                        self.unmark(&c.fd.as_ref().unwrap().meta()?);
                         let g = self.group(&o.path.lock().unwrap());
                         g.iter().for_each(|g| self.tell_places(g));
                     }
@@ -591,14 +490,14 @@ impl Share {
                 c.state = State::Direct;
                 c.dirty = false;
                 #[cfg(target_os = "linux")]
-                crate::small::saved(self, &o.path.lock().unwrap(), &rustix::fs::fstat(c.fd.as_ref().unwrap()).map_err(fault)?);
+                crate::small::saved(self, &o.path.lock().unwrap(), &c.fd.as_ref().unwrap().meta()?);
             }
             if disk {
                 let path = o.path.lock().unwrap().clone();
                 let (dir, _) = self.parent(&path)?;
-                rustix::fs::fsync(&dir).map_err(fault)?;
+                dir.sync()?;
             }
-            let s = rustix::fs::fstat(c.fd.as_ref().unwrap()).map_err(fault)?;
+            let s = c.fd.as_ref().unwrap().meta()?;
             c.base = same(&s);
             c.new = false;
             return Ok(Response::Saved { attr: attr(&s).ok_or(Fault::AccessDenied)?, other });
@@ -606,8 +505,8 @@ impl Share {
         // An empty new file, or no change.
         let path = o.path.lock().unwrap().clone();
         if let Some(t) = c.mtime.take() {
-            let fd = self.open(&path, OFlags::RDONLY | OFlags::NONBLOCK)?;
-            rustix::fs::futimens(&fd, &times(t)).map_err(fault)?;
+            let fd = self.file(&path)?;
+            fd.set_time(t)?;
         }
         Ok(Response::Saved { attr: self.stat(&path)?, other })
     }
@@ -619,33 +518,32 @@ impl Share {
         let (dir, name) = self.parent(&path)?;
         let group = self.group(&path);
         let new = self.own("new")?;
-        let current = match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        let current = match dir.meta(name) {
             Ok(s) => Some(s),
-            Err(Errno::NOENT) => None,
-            Err(e) => return Err(fault(e)),
+            Err(Fault::NotFound) => None,
+            Err(e) => return Err(e),
         };
         let mut other = None;
         match current {
-            Some(s) if is_file(&s) && same(&s) == c.base => {
+            Some(s) if s.is_file() && same(&s) == c.base => {
                 if !c.new {
                     self.keep(&mut names, &dir, &path, &s, &o.owner, "changed", false)?;
                 }
                 if let Some(g) = &group {
-                    self.plan_spread(g, &path, s.st_ino)?;
+                    self.plan_spread(g, &path, s.id)?;
                 }
-                self.in_dir(split(&path).0, &dir, None, None, || rustix::fs::renameat(&new, hidden, &dir, name).map_err(fault))?;
+                self.in_dir(split(&path).0, &dir, None, None, || new.rename(hidden, &dir, name))?;
                 self.unmark(&s);
             }
             // Another computer deleted it. The change is newer, so the file comes back.
-            None => self.in_dir(split(&path).0, &dir, Some(name), None, || place(&new, hidden, &dir, name, false).map_err(fault))?,
+            None => self.in_dir(split(&path).0, &dir, Some(name), None, || new.place(hidden, &dir, name, false))?,
             // The answer to this change got lost before.
-            Some(s) if c.brought && is_file(&s) && {
-                let m = rustix::fs::fstat(c.fd.as_ref().unwrap()).map_err(fault)?;
-                (m.st_size, m.st_mtime, m.st_mtime_nsec) == (s.st_size, s.st_mtime, s.st_mtime_nsec)
+            Some(s) if c.brought && s.is_file() && {
+                let m = c.fd.as_ref().unwrap().meta()?;
+                (m.size, m.mtime) == (s.size, s.mtime)
             } => {
-                let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-                c.fd = Some(rustix::fs::openat(&dir, name, flags, Mode::empty()).map_err(fault)?);
-                let _ = rustix::fs::unlinkat(&new, hidden, AtFlags::empty());
+                c.fd = Some(dir.file(name, How::Change)?);
+                let _ = new.remove(hidden);
             }
             // Another computer changed it. Both stay.
             Some(_) => {
@@ -656,7 +554,7 @@ impl Share {
                 other = Some(full);
             }
         }
-        let s = rustix::fs::fstat(c.fd.as_ref().unwrap()).map_err(fault)?;
+        let s = c.fd.as_ref().unwrap().meta()?;
         let now_at = other.clone().unwrap_or(path);
         let kept = names.get(&now_at).map_or(0, |l| l.kept);
         names.insert(now_at, Last { key: o.owner.key, same: same(&s), kept });
@@ -672,22 +570,21 @@ impl Share {
         let mut names = self.changes.names.lock().unwrap();
         let path = o.path.lock().unwrap().clone();
         let (dir, name) = self.parent(&path)?;
-        let mine = rustix::fs::fstat(c.fd.as_ref().unwrap()).map_err(fault)?;
-        match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(s) if s.st_ino == mine.st_ino => {
+        let mine = c.fd.as_ref().unwrap().meta()?;
+        match dir.meta(name) {
+            Ok(s) if s.id == mine.id => {
                 let kept = names.get(&path).map_or(0, |l| l.kept);
                 names.insert(path, Last { key: o.owner.key, same: same(&mine), kept });
                 return Ok(None);
             }
-            Ok(_) | Err(Errno::NOENT) => {}
-            Err(e) => return Err(fault(e)),
+            Ok(_) | Err(Fault::NotFound) => {}
+            Err(e) => return Err(e),
         }
         // Our bytes are in a file without a name now. Give it one.
         let new = self.own("new")?;
-        let f = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(&new, hex(&id), f, FILE).map_err(fault)?;
-        copy(c.fd.as_ref().unwrap(), &fd)?;
-        rustix::fs::futimens(&fd, &times(attr(&mine).map_or(0, |a| a.mtime))).map_err(fault)?;
+        let fd = new.file(&hex(&id), How::New)?;
+        c.fd.as_ref().unwrap().copy_to(&fd)?;
+        fd.set_time(attr(&mine).map_or(0, |a| a.mtime))?;
         let n = self.beside(&new, &hex(&id), &dir, name, &o.owner)?;
         log!("{}: {path} changed on two computers. The second one is {n}", self.name);
         let full = join(split(&path).0, &n);
@@ -697,7 +594,7 @@ impl Share {
     }
 
     /// Puts the file next to `name`, with a name that says where it came from.
-    fn beside(&self, from: &OwnedFd, hidden: &str, dir: &OwnedFd, name: &str, who: &Caller) -> Answer<String> {
+    fn beside(&self, from: &Folder, hidden: &str, dir: &Folder, name: &str, who: &Caller) -> Answer<String> {
         let (stem, end) = match name.rfind('.') {
             Some(i) if i > 0 && name.len() - i <= 16 => name.split_at(i),
             _ => (name, ""),
@@ -711,25 +608,25 @@ impl Share {
                 cut -= 1;
             }
             let name = format!("{}{tag}", &stem[..cut]);
-            match place(from, hidden, dir, &name, false) {
+            match from.place(hidden, dir, &name, false) {
                 Ok(()) => return Ok(name),
-                Err(Errno::EXIST) => {}
-                Err(e) => return Err(fault(e)),
+                Err(Fault::Exists) => {}
+                Err(e) => return Err(e),
             }
         }
         Err(Fault::Exists)
     }
 
     /// Keeps the content that a change replaces. `take`: the name goes away too. Gives the id of the old version.
-    fn keep(&self, names: &mut HashMap<String, Last>, dir: &OwnedFd, path: &str, s: &Stat, who: &Caller, why: &str, take: bool) -> Answer<Option<String>> {
+    fn keep(&self, names: &mut HashMap<String, Last>, dir: &Folder, path: &str, s: &Meta, who: &Caller, why: &str, take: bool) -> Answer<Option<String>> {
         let name = split(path).1;
         // This computer wrote it a short time ago. A version from before is there already.
         let own = names.get(path).is_some_and(|l| l.key == who.key && l.same == same(s) && now().saturating_sub(l.kept) < OFTEN);
         // Programs make and delete files for a moment, for example locks.
-        let short = why == "deleted" && now().saturating_sub(s.st_mtime.max(0) as u64) < 60 && names.get(path).is_some_and(|l| l.key == who.key && l.same == same(s));
-        if s.st_size == 0 || own || short {
+        let short = why == "deleted" && now().saturating_sub(s.mtime.0.max(0) as u64) < 60 && names.get(path).is_some_and(|l| l.key == who.key && l.same == same(s));
+        if s.size == 0 || own || short {
             if take {
-                rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(fault)?;
+                dir.remove(name)?;
                 self.drop_small(s);
             }
             return Ok(None);
@@ -741,7 +638,7 @@ impl Share {
             id: format!("{}-{}", now(), data_encoding::HEXLOWER.encode(&r)),
             time: now(),
             path: path.into(),
-            size: s.st_size as u64,
+            size: s.size,
             why: why.into(),
             by: who.name.clone(),
         };
@@ -752,18 +649,14 @@ impl Share {
         }
         if noted == Err(Fault::Full) && take {
             // The person makes space on a full disk.
-            return rustix::fs::unlinkat(dir, name, AtFlags::empty()).map(|_| None).map_err(fault);
+            return dir.remove(name).map(|_| None);
         }
         noted?;
         if take {
-            place(dir, name, &old, &e.id, false).map_err(fault)?;
+            dir.place(name, &old, &e.id, false)?;
         } else {
-            match rustix::fs::linkat(dir, name, &old, &e.id, AtFlags::empty()) {
-                Ok(()) => {}
-                // A disk without links. For a moment, the name does not exist.
-                Err(Errno::PERM | Errno::OPNOTSUPP | Errno::MLINK) => rustix::fs::renameat(dir, name, &old, &e.id).map_err(fault)?,
-                Err(e) => return Err(fault(e)),
-            }
+            // On a disk without links, the name does not exist for a moment.
+            dir.link_or_rename(name, &old, &e.id)?;
         }
         if let Some(l) = names.get_mut(path) {
             l.kept = now();
@@ -773,25 +666,16 @@ impl Share {
         Ok(Some(e.id))
     }
 
-    fn note(&self, old: &OwnedFd, e: &Old) -> Answer<()> {
-        let f = OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(old, "list", f, Mode::from_raw_mode(0o600)).map_err(fault)?;
+    fn note(&self, old: &Folder, e: &Old) -> Answer<()> {
         let mut line = serde_json::to_vec(e).expect("it is only text and numbers");
         line.push(b'\n');
-        let end = rustix::fs::fstat(&fd).map_err(fault)?.st_size as u64;
-        let mut f = File::from(fd);
-        f.write_all(&line).map_err(|e| {
-            // Half a line would also break the next one.
-            let _ = f.set_len(end);
-            e.raw_os_error().map_or_else(|| Fault::Io(e.to_string()), |n| fault(Errno::from_raw_os_error(n)))
-        })
+        old.file("list", How::Append)?.append(&line)
     }
 
     /// On a full disk, old versions go away before their time, the oldest first.
     /// True if there is more space now.
     fn make_room(&self, _names: &HashMap<String, Last>) -> Answer<bool> {
-        let s = rustix::fs::fstatvfs(&*self.root()).map_err(fault)?;
-        let (total, free) = (s.f_blocks.saturating_mul(s.f_frsize), s.f_bavail.saturating_mul(s.f_frsize));
+        let (total, free) = self.root().space()?;
         // Some disks do not tell their size.
         let want = (total / 50).clamp(4 << 20, 2 << 30);
         if total == 0 || free >= want {
@@ -821,18 +705,18 @@ impl Share {
         if let (State::Hidden, Some(fd)) = (&c.state, &c.fd) {
             let r = (|| -> Answer<()> {
                 let new = self.own("new")?;
-                let size = rustix::fs::fstat(fd).map_err(fault)?.st_size as u64;
+                let size = fd.meta()?.size;
                 if gone || size == 0 {
-                    return rustix::fs::unlinkat(&new, hex(&id), AtFlags::empty()).map_err(fault);
+                    return new.remove(&hex(&id));
                 }
                 let _names = self.changes.names.lock().unwrap();
                 let old = self.own("old")?;
                 let e = Old { id: format!("{}-{}", now(), &hex(&id)[..8]), time: now(), path: path.clone(), size, why: "unfinished".into(), by: o.owner.name.clone() };
                 if self.note(&old, &e) == Err(Fault::Full) {
                     // The program knows that the save failed. The part of it would only fill the disk.
-                    return rustix::fs::unlinkat(&new, hex(&id), AtFlags::empty()).map_err(fault);
+                    return new.remove(&hex(&id));
                 }
-                rustix::fs::renameat(&new, hex(&id), &old, &e.id).map_err(fault)?;
+                new.rename(&hex(&id), &old, &e.id)?;
                 log!("{}: the change of {path} did not finish. It is in the list of old versions", self.name);
                 Ok(())
             })();
@@ -844,9 +728,9 @@ impl Share {
         if c.new && !gone && c.dirty {
             let _names = self.changes.names.lock().unwrap();
             if let Ok((dir, name)) = self.parent(&path)
-                && rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|s| same(&s) == c.base)
+                && dir.meta(name).is_ok_and(|s| same(&s) == c.base)
             {
-                let _ = rustix::fs::unlinkat(&dir, name, AtFlags::empty());
+                let _ = dir.remove(name);
             }
         }
         c.fd = None;
@@ -860,7 +744,7 @@ impl Share {
         let to = &if have == *from { join(split(&have).0, split(to).1) } else { have };
         let (fd, fname) = self.parent(from)?;
         let (td, tname) = self.parent(to)?;
-        let s = rustix::fs::statat(&fd, fname, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
+        let s = fd.meta(fname)?;
         let a = attr(&s).ok_or(Fault::AccessDenied)?;
         if from == to {
             return Ok(Response::Done);
@@ -868,17 +752,17 @@ impl Share {
         if to.starts_with(&format!("{from}/")) {
             return Err(Fault::BadRequest);
         }
-        let target = match rustix::fs::statat(&td, tname, AtFlags::SYMLINK_NOFOLLOW) {
+        let target = match td.meta(tname) {
             Ok(t) => Some(t),
-            Err(Errno::NOENT) => None,
-            Err(e) => return Err(fault(e)),
+            Err(Fault::NotFound) => None,
+            Err(e) => return Err(e),
         };
         let move_it = |new: bool| -> Answer<()> {
             let go = || {
                 if new {
-                    place(&fd, fname, &td, tname, a.kind == Kind::Dir).map_err(fault)
+                    fd.place(fname, &td, tname, a.kind == Kind::Dir)
                 } else {
-                    rustix::fs::renameat(&fd, fname, &td, tname).map_err(fault)
+                    fd.rename(fname, &td, tname)
                 }
             };
             let (a, b) = (split(from).0, split(to).0);
@@ -894,16 +778,16 @@ impl Share {
         self.add_links(links.iter().map(|(p, g)| (moved(p, from, to).unwrap(), g.clone())).collect())?;
         match target {
             // Two places of one file. The system would do nothing, and both would stay.
-            Some(t) if replace && a.kind == Kind::File && t.st_ino == s.st_ino => {
-                self.in_dir(split(from).0, &fd, None, Some(fname), || rustix::fs::unlinkat(&fd, fname, AtFlags::empty()).map_err(fault))?;
+            Some(t) if replace && a.kind == Kind::File && t.id == s.id => {
+                self.in_dir(split(from).0, &fd, None, Some(fname), || fd.remove(fname))?;
             }
             Some(t) if replace => {
                 attr(&t).ok_or(Fault::AccessDenied)?;
-                if is_file(&t) && a.kind == Kind::File && t.st_ino != s.st_ino {
+                if t.is_file() && a.kind == Kind::File && t.id != s.id {
                     self.keep(&mut names, &td, to, &t, who, "changed", false)?;
                 }
                 if let Some(g) = &group {
-                    self.plan_spread(g, to, t.st_ino)?;
+                    self.plan_spread(g, to, t.id)?;
                 }
                 move_it(false)?;
                 for o in self.changes.open.lock().unwrap().values() {
@@ -937,7 +821,7 @@ impl Share {
         }
         self.drop_links(&links);
         if a.kind == Kind::File && !links.is_empty() {
-            self.renamed_link(from, to, s.st_ino);
+            self.renamed_link(from, to, s.id);
         }
         drop(names);
         if let (Some(p), Some(g)) = (&places, &group) {
@@ -953,12 +837,12 @@ impl Share {
         let group = self.group(path);
         let mut swapped = false;
         let (dir, name) = self.parent(path)?;
-        let s = rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
+        let s = dir.meta(name)?;
         if only.is_some() && !self.knows(who, &s, only, mine) {
             return Err(Fault::Stale);
         }
         match (attr(&s).ok_or(Fault::AccessDenied)?.kind, is_dir) {
-            (Kind::Dir, true) => self.in_dir(split(path).0, &dir, None, Some(name), || rustix::fs::unlinkat(&dir, name, AtFlags::REMOVEDIR).map_err(fault))?,
+            (Kind::Dir, true) => self.in_dir(split(path).0, &dir, None, Some(name), || dir.remove_folder(name))?,
             (Kind::File, false) => {
                 let id = self.in_dir(split(path).0, &dir, None, Some(name), || self.keep(&mut names, &dir, path, &s, who, "deleted", true))?;
                 self.unmark(&s);
@@ -995,10 +879,11 @@ impl Share {
         self.refresh();
         self.spread_rest();
         if self.changes.dirty.swap(false, Ordering::Relaxed)
-            && let Err(e) = self.open("", OFlags::RDONLY | OFlags::DIRECTORY).and_then(|f| rustix::fs::syncfs(&f).map_err(fault))
+            && let Err(e) = self.folder("").and_then(|f| f.sync_all())
         {
-            // ZeroFS says "not found" when a file went away before its bytes were on the disk.
-            if e != Fault::NotFound {
+            // ZeroFS says these for a file that went away before its times were on the disk. All others
+            // are on their way. The next try is without that error.
+            if !matches!(e, Fault::NotFound | Fault::AccessDenied) {
                 log!("{}: the disk did not store everything: {e}. Trying again", self.name);
             }
             self.changes.dirty.store(true, Ordering::Relaxed);
@@ -1021,46 +906,41 @@ impl Share {
 
     /// At the start: what a crash left behind. Nobody knows the names of these files any more.
     pub fn recover(&self) -> Answer<()> {
-        if rustix::fs::statat(&*self.root(), OWN, AtFlags::SYMLINK_NOFOLLOW).is_err() {
+        if self.root().meta(OWN).is_err() {
             return Ok(());
         }
         let (new, old) = (self.own("new")?, self.own("old")?);
-        for e in Dir::read_from(&new).map_err(fault)? {
-            let e = e.map_err(fault)?;
-            let Ok(n) = e.file_name().to_str() else { continue };
-            if n == "." || n == ".." {
-                continue;
-            }
-            let s = rustix::fs::statat(&new, n, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
+        for (n, _) in new.list()? {
+            let n = &*n;
+            let s = new.meta(n)?;
             // `link-`: one more name for a file that has its place.
-            if s.st_size == 0 || n.starts_with("link-") {
-                rustix::fs::unlinkat(&new, n, AtFlags::empty()).map_err(fault)?;
+            if s.size == 0 || n.starts_with("link-") {
+                new.remove(n)?;
                 continue;
             }
-            let o = Old { id: format!("{}-{}", now(), &n[..n.len().min(8)]), time: now(), path: "(unknown)".into(), size: s.st_size as u64, why: "unfinished".into(), by: String::new() };
-            rustix::fs::renameat(&new, n, &old, &o.id).map_err(fault)?;
+            let o = Old { id: format!("{}-{}", now(), &n[..n.len().min(8)]), time: now(), path: "(unknown)".into(), size: s.size, why: "unfinished".into(), by: String::new() };
+            new.rename(n, &old, &o.id)?;
             self.note(&old, &o)?;
         }
         // Computers that did not come back for a month.
         let open = self.own("open")?;
-        for e in Dir::read_from(&open).map_err(fault)? {
-            let e = e.map_err(fault)?;
-            let s = rustix::fs::statat(&open, e.file_name(), AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
-            if is_file(&s) && now().saturating_sub(s.st_mtime as u64) > 30 * 24 * 3600 {
-                rustix::fs::unlinkat(&open, e.file_name(), AtFlags::empty()).map_err(fault)?;
+        for (n, _) in open.list()? {
+            let n = &*n;
+            let s = open.meta(n)?;
+            if s.is_file() && now().saturating_sub(s.mtime.0 as u64) > 30 * 24 * 3600 {
+                open.remove(n)?;
             }
         }
         // Files without a line, from a crash or a full disk.
         let known: std::collections::HashSet<String> = self.old()?.into_iter().map(|o| o.id).collect();
-        for e in Dir::read_from(&old).map_err(fault)? {
-            let e = e.map_err(fault)?;
-            let Ok(n) = e.file_name().to_str() else { continue };
-            if [".", "..", "list", "list.new"].contains(&n) || known.contains(n) {
+        for (n, _) in old.list()? {
+            let n = &*n;
+            if ["list", "list.new"].contains(&n) || known.contains(n) {
                 continue;
             }
-            let s = rustix::fs::statat(&old, n, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
-            if is_file(&s) {
-                self.note(&old, &Old { id: n.into(), time: now(), path: "(unknown)".into(), size: s.st_size as u64, why: "unfinished".into(), by: String::new() })?;
+            let s = old.meta(n)?;
+            if s.is_file() {
+                self.note(&old, &Old { id: n.into(), time: now(), path: "(unknown)".into(), size: s.size, why: "unfinished".into(), by: String::new() })?;
             }
         }
         Ok(())
@@ -1068,17 +948,18 @@ impl Share {
 
     /// The old versions, the oldest first.
     pub fn old(&self) -> Answer<Vec<Old>> {
-        if rustix::fs::statat(&*self.root(), OWN, AtFlags::SYMLINK_NOFOLLOW).is_err() {
+        if self.root().meta(OWN).is_err() {
             return Ok(vec![]);
         }
         let old = self.own("old")?;
-        let fd = match rustix::fs::openat(&old, "list", OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+        let fd = match old.file("list", How::Read) {
             Ok(f) => f,
-            Err(Errno::NOENT) => return Ok(vec![]),
-            Err(e) => return Err(fault(e)),
+            Err(Fault::NotFound) => return Ok(vec![]),
+            Err(e) => return Err(e),
         };
         // A crash can cut the last line.
-        Ok(BufReader::new(File::from(fd)).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str(&l).ok()).collect())
+        let all = fd.read_all(0, fd.meta()?.size as usize)?;
+        Ok(all.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect())
     }
 
     /// Deletes the old versions from before `limit` (seconds since 1970).
@@ -1097,28 +978,27 @@ impl Share {
         for o in &gone {
             // The id comes from a file. It must not be a path.
             if !o.id.contains('/') {
-                if let Ok(s) = rustix::fs::statat(&old, &o.id, AtFlags::SYMLINK_NOFOLLOW)
+                if let Ok(s) = old.meta(&o.id)
                     // Another place can still show it.
-                    && s.st_nlink == 1
+                    && s.links == 1
                 {
                     self.drop_small(&s);
                 }
-                match rustix::fs::unlinkat(&old, &o.id, AtFlags::empty()) {
-                    Ok(()) | Err(Errno::NOENT) => {}
-                    Err(e) => return Err(fault(e)),
+                match old.remove(&o.id) {
+                    Ok(()) | Err(Fault::NotFound) => {}
+                    Err(e) => return Err(e),
                 }
             }
         }
-        let f = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(&old, "list.new", f, Mode::from_raw_mode(0o600)).map_err(fault)?;
+        let fd = old.file("list.new", How::Private)?;
         let mut all = Vec::new();
         for o in &stay {
             all.extend(serde_json::to_vec(o).expect("it is only text and numbers"));
             all.push(b'\n');
         }
-        write_all(&fd, &all, 0)?;
-        rustix::fs::fsync(&fd).map_err(fault)?;
-        rustix::fs::renameat(&old, "list.new", &old, "list").map_err(fault)?;
+        fd.write_all(&all, 0)?;
+        fd.sync()?;
+        old.rename("list.new", &old, "list")?;
         self.end_gone(&gone);
         Ok(gone.len())
     }
@@ -1139,7 +1019,7 @@ impl Share {
         let _places = pool();
         let _names = self.changes.names.lock().unwrap();
         let old = self.own("old")?;
-        let s = rustix::fs::statat(&old, id, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
+        let s = old.meta(id)?;
         let mut path = o.path.clone();
         if self.make_way(split(&path).0).is_err() {
             // A file has the name of the folder now. Then it goes to the top.
@@ -1147,7 +1027,7 @@ impl Share {
         }
         let path = self.real(&path)?;
         let (dir, name) = self.parent(&path)?;
-        let new = match self.in_dir(split(&path).0, &dir, Some(name), None, || place(&old, id, &dir, name, false).map_err(fault)) {
+        let new = match self.in_dir(split(&path).0, &dir, Some(name), None, || old.place(id, &dir, name, false)) {
             Ok(()) => path,
             Err(Fault::Exists) => join(split(&path).0, &self.beside(&old, id, &dir, name, &Caller { key: [0; 32], name: "deleted files".into() })?),
             Err(e) => return Err(e),
@@ -1175,44 +1055,37 @@ impl Share {
         self.make_way(split(dir).0)?;
         let real = self.real(dir)?;
         let (fd, name) = self.parent(&real)?;
-        self.in_dir(split(&real).0, &fd, Some(name), None, || rustix::fs::mkdirat(&fd, name, DIR).map_err(fault))
+        self.in_dir(split(&real).0, &fd, Some(name), None, || fd.make(name))
     }
 
     /// Puts a copy of an old version next to the place where it was. It never replaces a file.
     pub fn restore(&self, id: &str) -> Answer<String> {
         let o = self.old()?.into_iter().find(|o| o.id == id && !o.id.contains('/')).ok_or(Fault::NotFound)?;
         let old = self.own("old")?;
-        let from = rustix::fs::openat(&old, &o.id, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(fault)?;
-        let s = rustix::fs::fstat(&from).map_err(fault)?;
+        let from = old.file(&o.id, How::Read)?;
+        let s = from.meta()?;
         let new = self.own("new")?;
         let hidden = format!("restore-{id}");
-        let f = OFlags::RDWR | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(&new, &hidden, f, FILE).map_err(fault)?;
-        copy(&from, &fd)?;
-        rustix::fs::fchmod(&fd, Mode::from_raw_mode(s.st_mode & 0o777)).map_err(fault)?;
-        rustix::fs::futimens(&fd, &times(attr(&s).map_or(0, |a| a.mtime))).map_err(fault)?;
-        rustix::fs::fsync(&fd).map_err(fault)?;
+        let fd = new.file(&hidden, How::New)?;
+        from.copy_to(&fd)?;
+        fd.set_rights(&s, None)?;
+        fd.set_time(attr(&s).map_or(0, |a| a.mtime))?;
+        fd.sync()?;
         // The folder can be gone too. Then the file goes to the top.
         let path = if o.path == "(unknown)" { format!("unfinished {id}") } else { o.path };
         let (dir, name, place_of) = match self.parent(&path) {
             Ok((d, n)) => (d, n.to_string(), split(&path).0),
-            Err(_) => (self.open("", OFlags::RDONLY | OFlags::DIRECTORY)?, split(&path).1.to_string(), ""),
+            Err(_) => (self.folder("")?, split(&path).1.to_string(), ""),
         };
-        match place(&new, &hidden, &dir, &name, false) {
+        match new.place(&hidden, &dir, &name, false) {
             Ok(()) => Ok(join(place_of, &name)),
-            Err(Errno::EXIST) => {
+            Err(Fault::Exists) => {
                 let n = self.beside(&new, &hidden, &dir, &name, &Caller { key: [0; 32], name: "old version".into() })?;
                 Ok(join(place_of, &n))
             }
-            Err(e) => Err(fault(e)),
+            Err(e) => Err(e),
         }
     }
-}
-
-fn with_exec(mode: u32, x: bool) -> Mode {
-    let m = mode & 0o777;
-    // Everybody who can read it can start it.
-    Mode::from_raw_mode(if x { m | ((m & 0o444) >> 2) } else { m & !0o111 })
 }
 
 fn join(dir: &str, name: &str) -> String {

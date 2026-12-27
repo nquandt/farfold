@@ -1,17 +1,12 @@
 //! What changed in the shared folder, also through other programs such as Samba.
 //!
-//! The kernel tells us (inotify). Each folder needs its own watch. A client says one time which
+//! `disk::Watcher` tells us. A client says one time which
 //! number it has, and then the server sends each change. So a client that was away also gets all
 //! changes, if they are still in the list. If not, it forgets everything that it knows.
+use crate::disk::{Answer, Watcher};
 use crate::proto::News;
 use crate::server::{OWN, Share};
-use crate::vfs::join;
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
-use rustix::io::Errno;
-use std::collections::{HashMap, VecDeque};
-use std::mem::MaybeUninit;
-use std::os::fd::OwnedFd;
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -97,14 +92,13 @@ pub fn start(share: &Arc<Share>) {
     let weak = Arc::downgrade(share);
     std::thread::spawn(move || {
         while let Some(s) = weak.upgrade() {
-            let (name, seen) = (s.name.clone(), s.root_age());
+            let (name, seen, at) = (s.name.clone(), s.root_age(), s.place().to_path_buf());
             drop(s);
-            let r = Watch::new(&weak, seen).and_then(|mut w| w.run());
+            let r = Watcher::new(&at, OWN).and_then(|w| run(&weak, seen, w));
             let Some(s) = weak.upgrade() else { return };
             s.feed.reset(false);
             if let Err(e) = r {
-                let why = if e == Errno::NOSPC { "too many folders for fs.inotify.max_user_watches".into() } else { e.to_string() };
-                log!("{name}: cannot see changes of other programs at once: {why}");
+                log!("{name}: cannot see changes of other programs at once: {e}");
                 drop(s);
                 for _ in 0..60 {
                     std::thread::sleep(Duration::from_secs(1));
@@ -119,121 +113,16 @@ pub fn start(share: &Arc<Share>) {
     });
 }
 
-struct Watch {
-    share: Weak<Share>,
-    /// The root of the share when this began. The disk can go away and come back.
-    seen: u64,
-    fd: OwnedFd,
-    dirs: HashMap<i32, String>,
-}
-
-impl Watch {
-    fn new(share: &Weak<Share>, seen: u64) -> Result<Self, Errno> {
-        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
-        let mut w = Watch { share: share.clone(), seen, fd, dirs: HashMap::new() };
-        w.add("")?;
-        if let Some(s) = share.upgrade() {
-            s.feed.reset(true);
-        }
-        Ok(w)
+/// Ends when it must begin again from the start. `seen`: the root of the share when this began. The
+/// disk can go away and come back.
+fn run(share: &Weak<Share>, seen: u64, mut w: Watcher) -> Answer<()> {
+    if let Some(s) = share.upgrade() {
+        s.feed.reset(true);
     }
-
-    /// A folder and all folders in it.
-    fn add(&mut self, top: &str) -> Result<(), Errno> {
-        let mut todo = vec![top.to_string()];
-        while let Some(dir) = todo.pop() {
-            let Some(s) = self.share.upgrade() else { return Ok(()) };
-            let flags = WatchFlags::CREATE
-                | WatchFlags::DELETE
-                | WatchFlags::MOVED_FROM
-                | WatchFlags::MOVED_TO
-                | WatchFlags::MODIFY
-                | WatchFlags::ATTRIB
-                | WatchFlags::ONLYDIR
-                | WatchFlags::DONT_FOLLOW
-                | WatchFlags::EXCL_UNLINK;
-            // First the watch and then the list: so no new folder stays unseen.
-            match inotify::add_watch(&self.fd, s.place().join(&dir), flags) {
-                Ok(wd) => self.dirs.insert(wd, dir.clone()),
-                // It went away in the meantime.
-                Err(Errno::NOENT | Errno::NOTDIR | Errno::ACCESS) if !dir.is_empty() => continue,
-                Err(e) => return Err(e),
-            };
-            for name in s.folders_in(&dir) {
-                if !(dir.is_empty() && name == OWN) {
-                    todo.push(join(&dir, &name));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn drop_tree(&mut self, top: &str) {
-        let below = format!("{top}/");
-        let old: Vec<i32> = self.dirs.iter().filter(|(_, d)| *d == top || d.starts_with(&below)).map(|(w, _)| *w).collect();
-        for wd in old {
-            self.dirs.remove(&wd);
-            let _ = inotify::remove_watch(&self.fd, wd);
-        }
-    }
-
-    /// Ends when it must begin again from the start.
-    fn run(&mut self) -> Result<(), Errno> {
-        let mut buf = vec![MaybeUninit::uninit(); 64 << 10];
-        loop {
-            let wait = Timespec { tv_sec: 1, tv_nsec: 0 };
-            match poll(&mut [PollFd::new(&self.fd, PollFlags::IN)], Some(&wait)) {
-                Ok(_) | Err(Errno::INTR) => {}
-                Err(e) => return Err(e),
-            }
-            let Some(share) = self.share.upgrade() else { return Ok(()) };
-            if share.root_age() != self.seen {
-                return Ok(());
-            }
-            let mut all = Vec::new();
-            let mut r = inotify::Reader::new(&self.fd, &mut buf);
-            loop {
-                match r.next() {
-                    Ok(e) => {
-                        all.push((e.wd(), e.events(), e.file_name().and_then(|n| n.to_str().ok()).map(String::from)));
-                        // Not for ever, if somebody changes files without a pause.
-                        if all.len() > 10_000 && r.is_buffer_empty() {
-                            break;
-                        }
-                    }
-                    Err(Errno::AGAIN | Errno::INTR) => break,
-                    Err(e) => return Err(e),
-                }
-            }
-            for (wd, what, name) in all {
-                if what.intersects(ReadFlags::QUEUE_OVERFLOW | ReadFlags::UNMOUNT) {
-                    return Ok(());
-                }
-                if what.contains(ReadFlags::IGNORED) {
-                    if self.dirs.remove(&wd).is_some_and(|d| d.is_empty()) {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                let (Some(dir), Some(name)) = (self.dirs.get(&wd), name) else { continue };
-                if dir.is_empty() && name == OWN {
-                    continue;
-                }
-                let path = join(dir, &name);
-                if !what.contains(ReadFlags::ISDIR) {
-                    share.feed.push(path);
-                    continue;
-                }
-                if what.intersects(ReadFlags::MOVED_FROM | ReadFlags::DELETE) {
-                    self.drop_tree(&path);
-                }
-                if what.intersects(ReadFlags::MOVED_TO | ReadFlags::CREATE) {
-                    self.add(&path)?;
-                }
-                // The end `/`: and everything in it.
-                let whole = !what.contains(ReadFlags::ATTRIB);
-                share.feed.push(if whole { path + "/" } else { path });
-            }
-        }
+    loop {
+        let news = w.next(Duration::from_secs(1))?;
+        let Some(s) = share.upgrade() else { return Ok(()) };
+        let Some(news) = news.filter(|_| s.root_age() == seen) else { return Ok(()) };
+        news.into_iter().for_each(|p| s.feed.push(p));
     }
 }

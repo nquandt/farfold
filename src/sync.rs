@@ -232,11 +232,16 @@ fn put(v: &Arc<Vfs>, l: &Local, n: i64, p: &Put) -> Result<Moved, Fault> {
         // A program has it open. It gets a copy, but only between two saves.
         let copy = new_id();
         let e = v.edits().iter().find(|e| *e.path() == *p.path || e.has_stage(&p.stage)).cloned();
-        match e.and_then(|e| e.copy_stage(&p.stage, &l.stage_path(&copy))) {
-            Some(Ok(())) => l.swap_stage(n, copy)?,
-            Some(Err(e)) => return Err(Fault::Io(format!("the disk of this computer: {e}"))),
-            None => return Err(Fault::Lost),
+        let to = l.stage_path(&copy);
+        let r = match e.and_then(|e| e.copy_stage(&p.stage, &to)) {
+            Some(Ok(())) => l.swap_stage(n, copy),
+            Some(Err(e)) => Err(Fault::Io(format!("the disk of this computer: {e}"))),
+            None => Err(Fault::Lost),
+        };
+        if r.is_err() {
+            let _ = std::fs::remove_file(&to);
         }
+        r?;
         p.stage = copy;
     }
     let Some(s) = l.stage_of(&p.version) else {

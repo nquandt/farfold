@@ -2042,7 +2042,7 @@ fn half_a_write_never_replaces_the_file() {
 
 #[test]
 fn a_share_waits_for_its_disk() {
-    use crate::server::disk_of;
+    use crate::disk::disk_of;
     assert_eq!(disk_of(Path::new("/proc/self")), Some("/proc".into()));
     assert_eq!(disk_of(Path::new("/")), None);
     let t = tempfile::tempdir().unwrap();

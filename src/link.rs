@@ -7,13 +7,11 @@
 //! The book can name too many places, for example after a crash. That does no harm: a place only
 //! follows if it still has the old file.
 use crate::change::{Caller, copy_small, name_locks, split};
+use crate::disk::{Folder, How, Meta, What};
 use crate::proto::*;
-use crate::server::{Answer, Share, fault};
-use rustix::fs::{AtFlags, Mode, OFlags, Stat};
-use rustix::io::Errno;
+use crate::server::{Answer, Share};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -82,10 +80,8 @@ impl Share {
         let (r, changed) = f(&mut new);
         if changed {
             let at = self.own("links")?;
-            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let fd = rustix::fs::openat(&at, "book.new", flags, Mode::from_raw_mode(0o600)).map_err(fault)?;
-            crate::change::write_all(&fd, &serde_json::to_vec(&new).expect("it is only text and numbers"), 0)?;
-            rustix::fs::renameat(&at, "book.new", &at, "book").map_err(fault)?;
+            at.file("book.new", How::Private)?.write_all(&serde_json::to_vec(&new).expect("it is only text and numbers"), 0)?;
+            at.rename("book.new", &at, "book")?;
             *b = Some(new);
         }
         Ok(r)
@@ -93,13 +89,13 @@ impl Share {
 
     fn read_book(&self) -> Answer<Book> {
         // Looking must not make folders.
-        let fd = match rustix::fs::openat(&*self.root(), ".farfold/links/book", OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+        let fd = match self.root().file_in(".farfold/links/book") {
             Ok(f) => f,
-            Err(Errno::NOENT) => return Ok(Book::default()),
-            Err(e) => return Err(fault(e)),
+            Err(Fault::NotFound) => return Ok(Book::default()),
+            Err(e) => return Err(e),
         };
-        let size = rustix::fs::fstat(&fd).map_err(fault)?.st_size as usize;
-        serde_json::from_slice(&crate::change::read_all(&fd, 0, size)?).map_err(|e| {
+        let size = fd.meta()?.size as usize;
+        serde_json::from_slice(&fd.read_all(0, size)?).map_err(|e| {
             log!("{}: the list of files with several places is damaged: {e}", self.name);
             Fault::Io("the list of files with several places is damaged".into())
         })
@@ -197,7 +193,7 @@ impl Share {
         let Some(t) = self.look(|b| b.todo.iter().find(|t| t.group == group).cloned()) else { return };
         let r = (|| -> Answer<()> {
             let (dir, name) = self.parent(&t.path)?;
-            let s = rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
+            let s = dir.meta(name)?;
             let mut r = Ok(());
             self.each(|share| {
                 for p in share.places_of(group) {
@@ -228,22 +224,22 @@ impl Share {
     }
 
     /// `path` gets the file `name` of `dir`, if it has an `old` one.
-    fn follow(&self, dir: &OwnedFd, name: &str, new: &Stat, path: &str, old: &[u64]) -> Answer<()> {
+    fn follow(&self, dir: &Folder, name: &str, new: &Meta, path: &str, old: &[u64]) -> Answer<()> {
         let mut names = name_locks(self);
         let (at, n) = match self.parent(path) {
             Err(Fault::NotFound | Fault::NotADirectory) => return Ok(()),
             r => r?,
         };
-        match rustix::fs::statat(&at, n, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(s) if s.st_ino != new.st_ino && old.contains(&s.st_ino) => {}
-            Ok(_) | Err(Errno::NOENT) => return Ok(()),
-            Err(e) => return Err(fault(e)),
+        match at.meta(n) {
+            Ok(s) if s.id != new.id && old.contains(&s.id) => {}
+            Ok(_) | Err(Fault::NotFound) => return Ok(()),
+            Err(e) => return Err(e),
         }
         let (own, hidden) = (self.own("new")?, format!("link-{}", crate::lock::text(&crate::lock::random::<8>())));
-        rustix::fs::linkat(dir, name, &own, &hidden, AtFlags::empty()).map_err(fault)?;
-        let r = self.in_dir(split(path).0, &at, None, None, || rustix::fs::renameat(&own, &hidden, &at, n).map_err(fault));
+        dir.link(name, &own, &hidden)?;
+        let r = self.in_dir(split(path).0, &at, None, None, || own.rename(&hidden, &at, n));
         if r.is_err() {
-            let _ = rustix::fs::unlinkat(&own, &hidden, AtFlags::empty());
+            let _ = own.remove(&hidden);
         }
         names.remove(path);
         crate::small::saved(self, path, new);
@@ -265,19 +261,15 @@ impl Share {
     pub fn swapped(&self, path: &str) -> Option<(String, u64)> {
         let (from, t, ino) = self.links.was.lock().unwrap().remove(path)?;
         let (dir, name) = self.parent(&from).ok()?;
-        let s = rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-        let file = rustix::fs::FileType::from_raw_mode(s.st_mode) == rustix::fs::FileType::RegularFile;
-        (t.elapsed() < SWAP && file && s.st_ino != ino && self.group(&from).is_none()).then_some((from, ino))
+        let s = dir.meta(name).ok()?;
+        (t.elapsed() < SWAP && s.is_file() && s.id != ino && self.group(&from).is_none()).then_some((from, ino))
     }
 
     /// Where else this file is: the share and the path.
     pub fn places(&self, path: &str) -> Answer<Vec<(String, String)>> {
         let path = self.real(path)?;
         let Some(g) = self.group(&path) else { return Ok(vec![]) };
-        let ino = |s: &Share, p: &str| {
-            let fd = s.open(p, OFlags::PATH | OFlags::NOFOLLOW).ok()?;
-            rustix::fs::fstat(&fd).ok().map(|s| s.st_ino)
-        };
+        let ino = |s: &Share, p: &str| s.meta(p).ok().map(|m| m.id);
         let (mine, mut out) = (ino(self, &path), vec![]);
         self.each(|s| {
             for p in s.places_of(&g) {
@@ -300,17 +292,17 @@ impl Share {
         let theirs = (!same).then(|| name_locks(there));
         let (from, to) = (&self.real(from)?, &there.real(to)?);
         let ((fd, fname), (td, tname)) = (self.parent(from)?, there.parent(to)?);
-        let s = rustix::fs::statat(&fd, fname, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
+        let s = fd.meta(fname)?;
         let dir = attr_kind(&s)? == Kind::Dir;
         if link && dir {
             return Err(Fault::IsADirectory);
         }
-        match rustix::fs::statat(&td, tname, AtFlags::SYMLINK_NOFOLLOW) {
+        match td.meta(tname) {
             Ok(_) => return Err(Fault::Exists),
-            Err(Errno::NOENT) => {}
-            Err(e) => return Err(fault(e)),
+            Err(Fault::NotFound) => {}
+            Err(e) => return Err(e),
         }
-        if s.st_dev != rustix::fs::fstat(&td).map_err(fault)?.st_dev {
+        if s.disk != td.own_meta()?.disk {
             return Err(Fault::Apart);
         }
         // Its change would go to the old place, and make a second file there.
@@ -324,14 +316,14 @@ impl Share {
             // First the book: a link that is not in it would lose the next change.
             self.add_links(vec![(from.clone(), g.clone())])?;
             there.add_links(vec![(to.clone(), g.clone())])?;
-            there.in_dir(split(to).0, &td, Some(tname), None, || rustix::fs::linkat(&fd, fname, &td, tname, AtFlags::empty()).map_err(|e| if e == Errno::XDEV { Fault::Apart } else { fault(e) }))?;
+            there.in_dir(split(to).0, &td, Some(tname), None, || fd.link(fname, &td, tname))?;
             drop((names, theirs));
             copy_small(&small, &small_there, &s, false);
             self.tell_places(&g);
         } else {
             there.add_links(before.iter().map(|(p, g)| (crate::change::moved(p, from, to).unwrap(), g.clone())).collect())?;
             self.in_dir(split(from).0, &fd, None, Some(fname), || {
-                there.in_dir(split(to).0, &td, Some(tname), None, || crate::change::place(&fd, fname, &td, tname, dir).map_err(|e| if e == Errno::XDEV { Fault::Apart } else { fault(e) }))
+                there.in_dir(split(to).0, &td, Some(tname), None, || fd.place(fname, &td, tname, dir))
             })?;
             self.drop_links(&before);
             names.retain(|k, _| !below(k, from));
@@ -348,17 +340,15 @@ impl Share {
         Ok(Response::Done)
     }
 
-    fn take_small(&self, from: &OwnedFd, to: &OwnedFd, top: &str) {
+    fn take_small(&self, from: &Folder, to: &Folder, top: &str) {
         let mut todo = vec![top.to_string()];
         while let Some(d) = todo.pop() {
-            let Ok(fd) = self.open(&d, OFlags::RDONLY | OFlags::DIRECTORY) else { continue };
-            let Ok(all) = rustix::fs::Dir::read_from(&fd) else { continue };
-            for e in all.flatten() {
-                let Some(n) = e.file_name().to_str().ok().filter(|n| *n != "." && *n != "..") else { continue };
-                let Ok(s) = rustix::fs::statat(&fd, n, AtFlags::SYMLINK_NOFOLLOW) else { continue };
-                match attr_kind(&s) {
-                    Ok(Kind::Dir) => todo.push(crate::vfs::join(&d, n)),
-                    Ok(Kind::File) if crate::thumb::is_picture(n) => copy_small(from, to, &s, true),
+            let Ok(fd) = self.folder(&d) else { continue };
+            for (n, _) in fd.list().unwrap_or_default() {
+                let Ok(s) = fd.meta(&n) else { continue };
+                match s.what {
+                    What::Folder => todo.push(crate::vfs::join(&d, &n)),
+                    What::File if crate::thumb::is_picture(&n) => copy_small(from, to, &s, true),
                     _ => {}
                 }
             }
@@ -366,6 +356,6 @@ impl Share {
     }
 }
 
-fn attr_kind(s: &Stat) -> Answer<Kind> {
+fn attr_kind(s: &Meta) -> Answer<Kind> {
     crate::server::attr(s).map(|a| a.kind).ok_or(Fault::AccessDenied)
 }

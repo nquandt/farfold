@@ -181,7 +181,9 @@ impl Stage {
         let mut n = self.now.lock().unwrap();
         self.store(&mut n)?;
         std::fs::copy(&self.path, to)?;
-        Ok(())
+        // The queue names only the copy from now on. After a power cut it must not be empty: a missing
+        // part counts as zeros. Windows wants the right to write for this.
+        OpenOptions::new().write(true).open(to)?.sync_all()
     }
 }
 

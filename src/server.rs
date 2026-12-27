@@ -1,16 +1,13 @@
 //! The computer that has the folder.
 //!
-//! The kernel keeps each path in the folder: `openat2` with `RESOLVE_BENEATH` and
-//! `RESOLVE_NO_SYMLINKS`. Links, devices, sockets and pipes are not in the share.
+//! `disk` keeps each path in the folder. Links, devices, sockets and pipes are not in the share.
 use crate::change::{Caller, Changes};
+use crate::disk::{File, Folder, Meta, What, is_mounted};
 use crate::proto::*;
 use crate::state::Access;
 use anyhow::{Context, Result, bail};
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Stat};
-use rustix::io::Errno;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -26,7 +23,7 @@ pub const OWN: &str = ".farfold";
 pub struct Share {
     dir: PathBuf,
     disk: Option<PathBuf>,
-    root: RwLock<Arc<OwnedFd>>,
+    root: RwLock<Arc<Folder>>,
     pub name: String,
     pub changes: Changes,
     pub links: crate::link::Links,
@@ -46,34 +43,18 @@ const TRUST: Duration = Duration::from_secs(5);
 
 /// Another share of this server, and what the computer may do there.
 pub type Other<'a> = dyn Fn(&str, &Option<Id>) -> Answer<(Arc<Share>, Access)> + 'a;
-pub type Answer<T> = std::result::Result<T, Fault>;
-
-pub fn fault(e: Errno) -> Fault {
-    match e {
-        Errno::NOENT => Fault::NotFound,
-        Errno::NOTDIR => Fault::NotADirectory,
-        Errno::ISDIR => Fault::IsADirectory,
-        Errno::EXIST => Fault::Exists,
-        Errno::NOTEMPTY => Fault::NotEmpty,
-        Errno::ROFS => Fault::ReadOnly,
-        Errno::NOSPC | Errno::DQUOT => Fault::Full,
-        Errno::NAMETOOLONG => Fault::NameTooLong,
-        // LOOP: a link in the path. XDEV: the path leaves the folder.
-        Errno::ACCESS | Errno::PERM | Errno::LOOP | Errno::XDEV => Fault::AccessDenied,
-        e => Fault::Io(e.to_string()),
-    }
-}
+pub use crate::disk::Answer;
 
 /// FNV-1a, 128 bits. It finds changes. It is no protection against an attacker.
-pub fn version(s: &Stat) -> FileVersion {
+pub fn version(s: &Meta) -> FileVersion {
     let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
     for v in [
-        s.st_ino as u64,
-        s.st_size as u64,
-        s.st_mtime as u64,
-        s.st_mtime_nsec as u64,
-        s.st_ctime as u64,
-        s.st_ctime_nsec as u64,
+        s.id,
+        s.size,
+        s.mtime.0 as u64,
+        s.mtime.1 as u64,
+        s.changed.0 as u64,
+        s.changed.1 as u64,
     ] {
         for b in v.to_le_bytes() {
             h = (h ^ b as u128).wrapping_mul(0x0000000001000000000000000000013b);
@@ -83,38 +64,19 @@ pub fn version(s: &Stat) -> FileVersion {
 }
 
 /// None for something that the share does not show.
-pub fn attr(s: &Stat) -> Option<Attr> {
-    let kind = match FileType::from_raw_mode(s.st_mode) {
-        FileType::RegularFile => Kind::File,
-        FileType::Directory => Kind::Dir,
-        _ => return None,
+pub fn attr(s: &Meta) -> Option<Attr> {
+    let kind = match s.what {
+        What::File => Kind::File,
+        What::Folder => Kind::Dir,
+        What::Other => return None,
     };
     Some(Attr {
         kind,
-        size: if kind == Kind::File { s.st_size as u64 } else { 0 },
-        mtime: (s.st_mtime as i64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(s.st_mtime_nsec as i64),
-        exec: s.st_mode & 0o100 != 0,
+        size: if kind == Kind::File { s.size } else { 0 },
+        mtime: s.time(),
+        exec: s.exec,
         version: version(s),
     })
-}
-
-fn open_root(dir: &Path) -> rustix::io::Result<OwnedFd> {
-    rustix::fs::open(dir, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-}
-
-/// Where the disk of this folder is mounted. None: it is the system disk.
-pub fn disk_of(folder: &Path) -> Option<PathBuf> {
-    folder.ancestors().find(|p| is_mounted(p)).filter(|p| p.parent().is_some()).map(PathBuf::from)
-}
-
-/// A folder where no disk is mounted is on the same disk as the folder around it.
-pub fn is_mounted(p: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Some(up) = p.parent() else { return true };
-    let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev());
-    matches!((dev(p), dev(up)), (Ok(a), Ok(b)) if a != b)
 }
 
 impl Share {
@@ -130,7 +92,7 @@ impl Share {
     }
 
     pub fn new(dir: &Path, name: Option<String>) -> Result<Self> {
-        let root = open_root(dir).with_context(|| format!("cannot open the folder {}", dir.display()))?;
+        let root = Folder::open(dir).with_context(|| format!("cannot open the folder {}", dir.display()))?;
         let name = name
             .or_else(|| dir.canonicalize().ok()?.file_name()?.to_str().map(String::from))
             .unwrap_or_else(|| "share".into());
@@ -146,27 +108,11 @@ impl Share {
         self.root_age.load(Ordering::SeqCst)
     }
 
-    /// The names of the folders in a folder. Links are not folders.
-    pub fn folders_in(&self, dir: &str) -> Vec<String> {
-        let Ok(fd) = self.open_exact(dir, OFlags::RDONLY | OFlags::DIRECTORY) else { return vec![] };
-        let Ok(all) = Dir::read_from(&fd) else { return vec![] };
-        all.flatten()
-            .filter_map(|e| {
-                let n = e.file_name().to_str().ok().filter(|n| *n != "." && *n != "..")?;
-                let dir = match e.file_type() {
-                    FileType::Unknown => rustix::fs::statat(&fd, n, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory),
-                    t => t == FileType::Directory,
-                };
-                dir.then(|| n.to_string())
-            })
-            .collect()
-    }
-
     pub fn is_at(&self, dir: &Path) -> bool {
         self.dir == dir
     }
 
-    pub fn root(&self) -> Arc<OwnedFd> {
+    pub fn root(&self) -> Arc<Folder> {
         self.root.read().unwrap().clone()
     }
 
@@ -175,10 +121,10 @@ impl Share {
         if self.disk.as_deref().is_some_and(|d| !is_mounted(d)) {
             return;
         }
-        let id = |s: Stat| (s.st_dev, s.st_ino);
-        let Ok(new) = open_root(&self.dir) else { return };
-        let old = rustix::fs::fstat(&*self.root()).map(id);
-        if rustix::fs::fstat(&new).map(id) != old {
+        let id = |s: Meta| (s.disk, s.id);
+        let Ok(new) = Folder::open(&self.dir) else { return };
+        let old = self.root().own_meta().ok().map(id);
+        if new.own_meta().ok().map(id) != old {
             log!("{}: the folder is a new one", self.name);
             *self.root.write().unwrap() = Arc::new(new);
             self.forget_links();
@@ -189,8 +135,8 @@ impl Share {
     /// The names in a folder with the key of `name`. The list of a folder stays in memory:
     /// a copy of many files would read it again for each file.
     fn alike(&self, dir: &str, name: &str) -> Answer<Vec<String>> {
-        let fd = self.open_exact(dir, OFlags::RDONLY | OFlags::DIRECTORY)?;
-        let s = rustix::fs::fstat(&fd).map_err(fault)?;
+        let fd = self.exact(dir, Folder::folder_in)?;
+        let s = fd.own_meta()?;
         let v = version(&s);
         let key = name_key(name);
         let mut all = self.keys.lock().unwrap();
@@ -201,14 +147,12 @@ impl Share {
             return Ok(k.names.get(&key).cloned().unwrap_or_default());
         }
         let mut names: HashMap<String, Vec<String>> = HashMap::new();
-        for e in Dir::read_from(&fd).map_err(fault)? {
-            if let Ok(n) = e.map_err(fault)?.file_name().to_str() {
-                names.entry(name_key(n)).or_default().push(n.into());
-            }
+        for (n, _) in fd.list()? {
+            names.entry(name_key(&n)).or_default().push(n);
         }
         let found = names.get(&key).cloned().unwrap_or_default();
         // The clock of a disk has steps. A folder that changed just now can change again unseen.
-        let fresh = crate::state::now() as i64 - (s.st_mtime as i64) < 2;
+        let fresh = crate::state::now() as i64 - s.mtime.0 < 2;
         if all.len() > 200 {
             all.clear();
         }
@@ -217,8 +161,8 @@ impl Share {
     }
 
     /// Does a change of names in one folder, and changes the list in memory too.
-    pub fn in_dir<T>(&self, dir: &str, fd: &OwnedFd, add: Option<&str>, del: Option<&str>, f: impl FnOnce() -> Answer<T>) -> Answer<T> {
-        let now = || rustix::fs::fstat(fd).map(|s| version(&s)).ok();
+    pub fn in_dir<T>(&self, dir: &str, fd: &Folder, add: Option<&str>, del: Option<&str>, f: impl FnOnce() -> Answer<T>) -> Answer<T> {
+        let now = || fd.own_meta().map(|s| version(&s)).ok();
         let before = now();
         let r = f()?;
         let after = now();
@@ -250,7 +194,7 @@ impl Share {
     /// The path as it is on the disk. The exact name wins. If the last name does not exist,
     /// it stays as it is.
     pub fn real(&self, path: &str) -> Answer<String> {
-        match self.open_exact(path, OFlags::PATH | OFlags::NOFOLLOW) {
+        match self.exact(path, Folder::meta_in) {
             Err(Fault::NotFound) => {}
             _ => return Ok(path.into()),
         }
@@ -264,60 +208,54 @@ impl Share {
         Ok(crate::vfs::join(&dir, same.first().filter(|n| !(dir.is_empty() && *n == OWN)).map_or(name, |n| n)))
     }
 
-    pub fn open(&self, path: &str, flags: OFlags) -> Answer<OwnedFd> {
-        match self.open_exact(path, flags) {
+    /// The real path also counts if it has other upper and lower case.
+    fn at<T>(&self, path: &str, f: impl Fn(&Folder, &str) -> Answer<T>) -> Answer<T> {
+        match self.exact(path, &f) {
             Err(Fault::NotFound) => {}
             r => return r,
         }
         let real = self.real(path)?;
-        if real == path { Err(Fault::NotFound) } else { self.open_exact(&real, flags) }
+        if real == path { Err(Fault::NotFound) } else { self.exact(&real, f) }
     }
-
-    fn open_exact(&self, path: &str, flags: OFlags) -> Answer<OwnedFd> {
+    fn exact<T>(&self, path: &str, f: impl Fn(&Folder, &str) -> Answer<T>) -> Answer<T> {
         if !good_path(path) {
             return Err(Fault::BadRequest);
         }
         if path.split('/').next() == Some(OWN) {
             return Err(Fault::NotFound);
         }
-        let path = if path.is_empty() { "." } else { path };
-        rustix::fs::openat2(
-            &*self.root(),
-            path,
-            flags | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
-        )
-        .map_err(fault)
+        f(&self.root(), path)
+    }
+    pub fn folder(&self, path: &str) -> Answer<Folder> {
+        self.at(path, Folder::folder_in)
+    }
+    pub fn file(&self, path: &str) -> Answer<File> {
+        self.at(path, Folder::file_in)
+    }
+    pub fn meta(&self, path: &str) -> Answer<Meta> {
+        self.at(path, Folder::meta_in)
     }
 
     pub fn stat(&self, path: &str) -> Answer<Attr> {
-        // PATH opens the name only. It cannot block on a pipe or start a device.
-        let fd = self.open(path, OFlags::PATH | OFlags::NOFOLLOW)?;
-        attr(&rustix::fs::fstat(&fd).map_err(fault)?).ok_or(Fault::AccessDenied)
+        attr(&self.meta(path)?).ok_or(Fault::AccessDenied)
     }
 
     fn find(&self, path: &str) -> Answer<Response> {
-        match self.open_exact(path, OFlags::PATH | OFlags::NOFOLLOW) {
+        match self.exact(path, Folder::meta_in) {
             Err(Fault::NotFound) => {
                 let real = self.real(path)?;
                 Ok(Response::Found { attr: self.stat(&real)?, name: (real != path).then_some(real) })
             }
-            _ => Ok(Response::Found { attr: self.stat(path)?, name: None }),
+            m => Ok(Response::Found { attr: attr(&m?).ok_or(Fault::AccessDenied)?, name: None }),
         }
     }
 
     fn list(&self, path: &str, after: Option<&str>) -> Answer<(Vec<Entry>, bool)> {
-        let fd = self.open(path, OFlags::RDONLY | OFlags::DIRECTORY)?;
+        let fd = self.folder(path)?;
         let mut names = Vec::new();
-        for e in Dir::read_from(&fd).map_err(fault)? {
-            let e = e.map_err(fault)?;
-            // A name that is not UTF-8 cannot go to Windows. It stays hidden for now.
-            let Ok(name) = e.file_name().to_str() else {
-                continue;
-            };
-            if name != "." && name != ".." && !(path.is_empty() && name == OWN) && after.is_none_or(|a| name > a) {
-                names.push(name.to_string());
+        for (name, _) in fd.list()? {
+            if !(path.is_empty() && name == OWN) && after.is_none_or(|a| *name > *a) {
+                names.push(name);
             }
         }
         names.sort_unstable();
@@ -325,11 +263,11 @@ impl Share {
         names.truncate(PAGE);
         let mut entries = Vec::with_capacity(names.len());
         for name in names {
-            match rustix::fs::statat(&fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            match fd.meta(&name) {
                 Ok(s) => entries.extend(attr(&s).map(|attr| Entry { name, attr })),
                 // Another program deleted it a moment ago.
-                Err(Errno::NOENT) => {}
-                Err(e) => return Err(fault(e)),
+                Err(Fault::NotFound) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok((entries, more))
@@ -339,9 +277,8 @@ impl Share {
         if len > MAX_READ {
             return Err(Fault::BadRequest);
         }
-        // NONBLOCK: a pipe that replaced the file cannot stop this thread.
-        let fd = self.open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?;
-        let check = || match attr(&rustix::fs::fstat(&fd).map_err(fault)?) {
+        let fd = self.file(path)?;
+        let check = || match attr(&fd.meta()?) {
             Some(a) if a.kind == Kind::Dir => Err(Fault::IsADirectory),
             Some(a) if a.version == want => Ok(a),
             Some(_) => Err(Fault::Stale),
@@ -349,29 +286,16 @@ impl Share {
         };
         let a = check()?;
         let len = a.size.saturating_sub(offset).min(len as u64) as usize;
-        let mut buf = vec![0; len];
-        let mut done = 0;
-        while done < len {
-            match rustix::io::pread(&fd, &mut buf[done..], offset + done as u64) {
-                Ok(0) => break,
-                Ok(n) => done += n,
-                Err(Errno::INTR) => {}
-                Err(e) => return Err(fault(e)),
-            }
-        }
-        buf.truncate(done);
+        let buf = fd.read_all(offset, len)?;
         // The bytes are of this version only if it is still the same after the read.
         check()?;
         Ok(buf)
     }
 
     fn space(&self) -> Answer<Response> {
-        let fd = self.open("", OFlags::RDONLY | OFlags::DIRECTORY)?;
-        let s = rustix::fs::fstatvfs(&fd).map_err(fault)?;
-        Ok(Response::Space {
-            total: s.f_blocks.saturating_mul(s.f_frsize),
-            free: s.f_bavail.saturating_mul(s.f_frsize),
-        })
+        let fd = self.folder("")?;
+        let (total, free) = fd.space()?;
+        Ok(Response::Space { total, free })
     }
 
     /// Answers requests until the other side closes the stream, or until `allowed` says no.
@@ -475,7 +399,8 @@ impl Share {
                     Err(Fault::Locked) => Err(Fault::Io(format!("{share} is locked"))),
                     Err(e) => Err(e),
                 },
-                change => self.change(caller, change, &data),
+                // Inside one share. Older clients do not know `Apart`.
+                change => self.change(caller, change, &data).map_err(|e| if e == Fault::Apart { Fault::AccessDenied } else { e }),
             };
             send(w, &answer.unwrap_or_else(Response::Error))?;
         }

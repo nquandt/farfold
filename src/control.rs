@@ -153,9 +153,9 @@ impl Disks {
             one.0 = None;
             let (me, f) = (self.clone(), f.clone());
             std::thread::spawn(move || {
-                let v = match rustix::fs::statvfs(&f.folder) {
-                    _ if f.disk.as_ref().is_some_and(|d| !crate::server::is_mounted(d)) => json!({ "problem": "The disk of this folder is not there" }),
-                    Ok(s) => json!({ "free": s.f_bavail.saturating_mul(s.f_frsize), "total": s.f_blocks.saturating_mul(s.f_frsize) }),
+                let v = match crate::disk::space_at(&f.folder) {
+                    _ if f.disk.as_ref().is_some_and(|d| !crate::disk::is_mounted(d)) => json!({ "problem": "The disk of this folder is not there" }),
+                    Ok((total, free)) => json!({ "free": free, "total": total }),
                     Err(e) => json!({ "problem": format!("The folder does not open: {e}") }),
                 };
                 me.0.lock().unwrap().insert(f.folder, (Some(Instant::now()), v));
