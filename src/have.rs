@@ -104,6 +104,10 @@ pub fn run(dir: &Dir, what: &[PathBuf], new: bool) -> Result<()> {
     if !failed.is_empty() || bad > 0 {
         bail!("the answer is not complete{}", if bad > 0 { format!(": {bad} files or folders could not be read") } else { String::new() });
     }
+    // A script must not take these files for new ones.
+    if new && left > 0 {
+        bail!("the list can have files that are in a drive");
+    }
     Ok(())
 }
 
