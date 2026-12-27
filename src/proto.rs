@@ -116,6 +116,41 @@ pub enum Request {
     /// Problems of the server. The first and last message of its stream, as `Drives`. Servers before
     /// 0.5 do not know it.
     Notices { magic: [u8; 8], version: u16 },
+    /// Are files with these contents here, or were they? At most `MANY` at a time. Servers before 0.6
+    /// do not know it.
+    Have { files: Vec<Want> },
+}
+
+/// How many files one `Have` asks for.
+pub const MANY: usize = 50;
+
+/// A file of a computer: the BLAKE3 of its content, and its name for a hint.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Want {
+    pub name: String,
+    pub size: u64,
+    pub hash: [u8; 32],
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum How {
+    /// This content is there now.
+    Here,
+    /// It was there until `time`, and the file has another content now.
+    Changed,
+    Deleted,
+    /// The file has another path now.
+    Moved,
+    /// Only the name is the same.
+    Name,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Found {
+    pub path: String,
+    pub how: How,
+    /// Seconds since 1970. 0 for `Here` and `Name`.
+    pub time: u64,
+    /// For `Restore`, as long as the old version is there.
+    pub id: Option<String>,
 }
 
 /// One line of the list of old versions.
@@ -196,6 +231,9 @@ pub enum Response {
     /// The rules for what stays on the computers.
     Ignore(String),
     Notices(Vec<Notice>),
+    /// For each file of the question. `left`: the server did not read so many files yet, so a "no" is
+    /// not sure.
+    Have { found: Vec<Vec<Found>>, left: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

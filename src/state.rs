@@ -610,3 +610,16 @@ mod tests {
         assert!(d.only_one("x").is_ok());
     }
 }
+
+/// `2026-12-25 14.03`, in UTC.
+pub fn day(t: u64) -> String {
+    let (d, s) = ((t / 86400) as i64 + 719_468, t % 86400);
+    let era = d.div_euclid(146_097);
+    let doe = d.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    format!("{y:04}-{m:02}-{:02} {:02}.{:02}", doy - (153 * mp + 2) / 5 + 1, s / 3600, s % 3600 / 60)
+}

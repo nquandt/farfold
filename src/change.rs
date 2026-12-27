@@ -666,7 +666,7 @@ impl Share {
         let who = if who.name.is_empty() { "computer" } else { &who.name };
         for n in 1..1000 {
             let more = if n == 1 { String::new() } else { format!(" {n}") };
-            let tag = format!(" (from {who}, {}{more}){end}", day(now()));
+            let tag = format!(" (from {who}, {}{more}){end}", crate::state::day(now()));
             let mut cut = stem.len().min(255 - tag.len());
             while !stem.is_char_boundary(cut) {
                 cut -= 1;
@@ -1176,17 +1176,4 @@ fn join(dir: &str, name: &str) -> String {
 pub fn moved(path: &str, from: &str, to: &str) -> Option<String> {
     let rest = path.strip_prefix(from)?;
     (rest.is_empty() || rest.starts_with('/')).then(|| format!("{to}{rest}"))
-}
-
-/// `2026-12-25 14.03`, in UTC.
-pub fn day(t: u64) -> String {
-    let (d, s) = ((t / 86400) as i64 + 719_468, t % 86400);
-    let era = d.div_euclid(146_097);
-    let doe = d.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + (m <= 2) as i64;
-    format!("{y:04}-{m:02}-{:02} {:02}.{:02}", doy - (153 * mp + 2) / 5 + 1, s / 3600, s % 3600 / 60)
 }

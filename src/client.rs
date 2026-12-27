@@ -296,6 +296,10 @@ impl Remote {
     pub fn ignore(&self) -> Result<String, Fault> {
         self.call(&Request::Ignore, |r, _| Ok(if let Response::Ignore(t) = r { Some(t) } else { None }))
     }
+    /// Where files with these contents are. See `Response::Have`.
+    pub fn have(&self, files: &[Want]) -> Result<(Vec<Vec<Found>>, u64), Fault> {
+        self.call(&Request::Have { files: files.to_vec() }, |r, _| Ok(if let Response::Have { found, left } = r { Some((found, left)) } else { None }))
+    }
     /// The newest deleted files, and the number and size of all.
     pub fn trash(&self) -> Result<(Vec<Old>, u64, u64), Fault> {
         self.call(&Request::Trash, |r, _| Ok(if let Response::Trash { files, count, size } = r { Some((files, count, size)) } else { None }))

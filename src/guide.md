@@ -24,6 +24,7 @@ Each folder here is a drive of [farfold](https://github.com/nquandt/farfold). It
 
 - Lists of names are cheap. The contents come over the network when a program opens a file, and can cost the user money.
 - Search names first, in the smallest folder that can have the file. Do not run `grep -r`, checksums or thumbnails over a whole drive.
+- To see if a file from outside is in a drive already: `farfold have <file or folder>`. It compares contents and downloads nothing.
 - farfold stops a program that loads very many files. Do not work around that. The user can allow it with `farfold trust`.
 
 ## Some folders stay on this computer

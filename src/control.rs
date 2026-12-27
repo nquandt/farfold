@@ -673,6 +673,12 @@ impl Desk {
                     None => self.drive(from)?.rename(path()?, to, false)?,
                 }
             }
+            // Files from outside: `have.rs` asks.
+            "have" => {
+                let files: Vec<crate::proto::Want> = serde_json::from_value(q["files"].clone())?;
+                let (found, left) = self.drive(text("drive")?)?.remote().have(&files)?;
+                return Ok((200, json!({ "found": found, "left": left })));
+            }
             // Where else a file is. The names of the drives are the ones of this computer.
             "places" => {
                 let from = text("drive")?;

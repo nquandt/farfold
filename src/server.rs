@@ -29,6 +29,7 @@ pub struct Share {
     pub links: crate::link::Links,
     keys: Mutex<HashMap<String, Keys>>,
     pub feed: crate::feed::Feed,
+    pub index: std::sync::OnceLock<Arc<crate::index::Index>>,
     root_age: AtomicU64,
     /// For `Response::Stored`.
     #[cfg(target_os = "linux")]
@@ -99,7 +100,7 @@ impl Share {
         let name = name
             .or_else(|| dir.canonicalize().ok()?.file_name()?.to_str().map(String::from))
             .unwrap_or_else(|| "share".into());
-        Ok(Share { dir: dir.into(), disk: None, root: RwLock::new(Arc::new(root)), name, changes: Changes::default(), links: Default::default(), keys: Default::default(), feed: Default::default(), root_age: AtomicU64::new(0), run: crate::lock::random() })
+        Ok(Share { dir: dir.into(), disk: None, root: RwLock::new(Arc::new(root)), name, changes: Changes::default(), links: Default::default(), keys: Default::default(), feed: Default::default(), index: Default::default(), root_age: AtomicU64::new(0), run: crate::lock::random() })
     }
 
     pub fn place(&self) -> &Path {
@@ -396,6 +397,11 @@ impl Share {
                     l.retain(|(s, _)| *s == self.name || other(s, &None).is_ok());
                     Response::Places(l)
                 }),
+                Request::Have { files } if files.len() > MANY => Err(Fault::BadRequest),
+                Request::Have { files } => match self.index.get() {
+                    Some(i) => i.have(self, &files).map(|(found, left)| Response::Have { found, left }).map_err(|e| Fault::Io(format!("{e:#}"))),
+                    None => Err(Fault::Io("the server has no index of this drive".into())),
+                },
                 Request::Ignore => Ok(Response::Ignore(crate::ignore::of_server())),
                 Request::Changes { epoch, since } => return self.tell(w, epoch, since, allowed),
                 Request::Hello { .. } | Request::Pair { .. } | Request::Drives { .. } | Request::Notices { .. } | Request::Unlock { .. } => Err(Fault::BadRequest),

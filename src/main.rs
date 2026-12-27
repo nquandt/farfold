@@ -30,7 +30,10 @@ mod here;
 mod stay;
 #[allow(dead_code)]
 mod ignore;
+#[cfg(target_os = "linux")]
+mod index;
 mod inodes;
+mod have;
 mod names;
 #[cfg(any(target_os = "macos", test))]
 mod nfs;
@@ -191,6 +194,15 @@ enum Command {
         what: Vec<PathBuf>,
         /// A folder, or a new name
         to: PathBuf,
+    },
+    /// Ask if files from outside are in the drives already, and where. It compares the contents, so
+    /// other names and folders are no problem. Nothing goes to the server
+    Have {
+        #[arg(required = true)]
+        what: Vec<PathBuf>,
+        /// Only the paths of files that are in no drive now, one on each line
+        #[arg(long)]
+        new: bool,
     },
     /// Keep a folder only on this computer. It goes from the server to its trash, and the other computers do not have it any more
     Local { path: PathBuf },
@@ -578,6 +590,7 @@ fn run() -> Result<()> {
         }
         Command::Move { what, to } => move_all(&dir, &what, &to, false),
         Command::Also { what, to } => move_all(&dir, &what, &to, true),
+        Command::Have { what, new } => have::run(&dir, &what, new),
         Command::Local { path } => stay_or_go(&dir, &path, false),
         Command::Shared { path } => stay_or_go(&dir, &path, true),
         Command::Ignore { edit, git } => ignore_list(&dir, edit, git),
@@ -663,7 +676,7 @@ fn run() -> Result<()> {
         Command::Old { share, text } => {
             let all = open_share(&dir, &share)?.old().map_err(anyhow::Error::from)?;
             for o in all.iter().filter(|o| o.path.contains(&text)) {
-                println!("{:<20} {} UTC  {:<10} {:>12}  {}  (by {})", o.id, change::day(o.time), o.why, o.size, o.path.escape_debug(), o.by);
+                println!("{:<20} {} UTC  {:<10} {:>12}  {}  (by {})", o.id, state::day(o.time), o.why, o.size, o.path.escape_debug(), o.by);
             }
             Ok(())
         }

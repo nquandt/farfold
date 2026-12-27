@@ -741,6 +741,7 @@ mod serving {
                 all.into_iter().filter_map(|(n, f, d)| r.share(&n, &f, d).ok()).collect()
             }));
             crate::feed::start(&new);
+            crate::index::start(&new, self.dir.path("index"));
             shares.insert(share.into(), new.clone());
             Ok(new)
         }

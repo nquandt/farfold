@@ -1605,7 +1605,8 @@ fn a_reader_cannot_change() {
     std::thread::sleep(Duration::from_millis(1100));
     sh(&t.a, "! echo no > f; ! echo no > g; ! rm f; ! mv f g; ! mkdir d; ! touch f; test $(cat f) = cloud; ls");
     assert_eq!(fs::read(t.real().join("f")).unwrap(), b"cloud");
-    assert_eq!(fs::read_dir(t.real()).unwrap().count(), 1);
+    // The server itself has a folder there.
+    assert_eq!(fs::read_dir(t.real()).unwrap().filter(|e| e.as_ref().unwrap().file_name() != crate::server::OWN).count(), 1);
 }
 
 /// The server has a change, but not on its disk, and then its power goes away. It comes back without the
@@ -2703,4 +2704,91 @@ fn the_note_about_a_change_goes_when_the_change_got_there() {
     soon(|| says(&t));
     fs::rename(&away, &real).unwrap();
     soon(|| real.join("late").exists() && !says(&t));
+}
+
+fn want(name: &str, d: &[u8]) -> crate::proto::Want {
+    crate::proto::Want { name: name.into(), size: d.len() as u64, hash: *blake3::hash(d).as_bytes() }
+}
+
+/// The server knows each content: where it is, and where it was.
+#[test]
+fn the_server_knows_what_it_has() {
+    use crate::proto::How;
+    let t = tempfile::tempdir().unwrap();
+    let (real, db) = (t.path().join("real"), t.path().join("db"));
+    fs::create_dir_all(real.join("a/b")).unwrap();
+    fs::write(real.join("a/b/one.step"), "one").unwrap();
+    fs::write(real.join("two"), "two").unwrap();
+    let open = |real: &Path, db: &Path| {
+        let s = Arc::new(Share::new(real, Some("s".into())).unwrap());
+        crate::feed::start(&s);
+        crate::index::start(&s, db.into());
+        s
+    };
+    let ask = |s: &Share, n: &str, d: &str| {
+        let (mut f, left) = s.index.get().unwrap().have(s, &[want(n, d.as_bytes())]).unwrap();
+        (f.remove(0).into_iter().map(|f| (f.path, f.how)).collect::<Vec<_>>(), left)
+    };
+    let is = |s: &Share, n: &str, d: &str, w: &[(&str, How)]| {
+        soon(|| ask(s, n, d).1 == 0);
+        let w: Vec<_> = w.iter().map(|(p, h)| (p.to_string(), *h)).collect();
+        soon(|| ask(s, n, d) == (w.clone(), 0));
+    };
+    let s = open(&real, &db);
+    is(&s, "x", "one", &[("a/b/one.step", How::Here)]);
+    is(&s, "TWO", "other", &[("two", How::Name)]);
+    is(&s, "x", "other", &[]);
+    // A folder moves, and all that is in it.
+    fs::rename(real.join("a"), real.join("c")).unwrap();
+    is(&s, "x", "one", &[("c/b/one.step", How::Here), ("a/b/one.step", How::Moved)]);
+    // As an editor saves: a new file gets the old name.
+    fs::write(real.join("two.new"), "three").unwrap();
+    fs::rename(real.join("two.new"), real.join("two")).unwrap();
+    is(&s, "x", "three", &[("two", How::Here)]);
+    is(&s, "x", "two", &[("two", How::Changed)]);
+    fs::write(real.join("two"), "four4").unwrap();
+    is(&s, "x", "three", &[("two", How::Changed)]);
+    fs::remove_file(real.join("two")).unwrap();
+    is(&s, "x", "four4", &[("two", How::Deleted)]);
+    // The copy in the share is enough for another server, also for what happened while it was off.
+    soon(|| real.join(".farfold/index.db").exists());
+    std::thread::sleep(Duration::from_secs(4));
+    drop(s);
+    std::thread::sleep(Duration::from_secs(3));
+    fs::remove_file(real.join("c/b/one.step")).unwrap();
+    fs::write(real.join("five"), "five").unwrap();
+    let s = open(&real, &t.path().join("db2"));
+    is(&s, "x", "five", &[("five", How::Here)]);
+    is(&s, "x", "four4", &[("two", How::Deleted)]);
+    soon(|| ask(&s, "x", "one").0.iter().any(|f| *f == ("c/b/one.step".into(), How::Deleted)) && ask(&s, "x", "one").0.iter().all(|f| f.1 != How::Here));
+}
+
+/// Over the network, with the old versions that the server has.
+#[test]
+fn a_computer_asks_if_a_file_is_there() {
+    use crate::proto::How;
+    let t = Two::new();
+    sh(&t.a, "mkdir d; echo old > d/f; echo gone > g");
+    soon(|| t.b.join("d/f").exists() && t.b.join("g").exists());
+    std::thread::sleep(Duration::from_secs(1));
+    // Another computer: of its own new files, the server keeps no old versions for some time.
+    sh(&t.b, "echo newer > d/f; rm g");
+    let k = t.dirs[0].client_key().unwrap();
+    let r = Remote::connect(t.m.link(&k, "cloud")).unwrap().0;
+    let ask = |d: &str| {
+        let (mut f, left): (Vec<Vec<crate::proto::Found>>, u64) = r.have(&[want("x", d.as_bytes())]).unwrap();
+        (f.remove(0), left)
+    };
+    soon(|| ask("newer\n").0.iter().any(|f| f.path == "d/f" && f.how == How::Here));
+    for (d, how) in [("old\n", How::Changed), ("gone\n", How::Deleted)] {
+        let first = || ask(d).0.into_iter().next();
+        soon(|| first().is_some_and(|f| f.how == how && f.id.is_some()));
+        r.restore(first().unwrap().id.as_ref().unwrap()).unwrap();
+        soon(|| first().is_some_and(|f| f.how == How::Here));
+    }
+    assert!(r.have(&vec![want("x", b"x"); crate::proto::MANY + 1]).is_err());
+    // The way of the command.
+    let v = crate::control::call(&t.dirs[1], "have", &serde_json::json!({ "drive": "cloud", "files": [want("x", b"newer\n")] })).unwrap();
+    let f: Vec<Vec<crate::proto::Found>> = serde_json::from_value(v["found"].clone()).unwrap();
+    assert!(f[0].iter().any(|f| f.how == How::Here));
 }
