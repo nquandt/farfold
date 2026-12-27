@@ -30,6 +30,7 @@ farfold status
 `install/` has one-line installers. `install/pack.sh` puts them and the programs in one folder for a web server.
 
 - Each drive is a folder in `~/share`, and shows all its files. Only the files that you open come to this computer. They stay in an encrypted store, 10% of the disk and 50 GB at most, and the ones that nobody uses go first.
+- farfold puts an `AGENTS.md` next to the drives: rules for AI agents that work with the files. To write your own, delete its first line, and farfold leaves it alone. Rules for one drive go in an `AGENTS.md` in that drive, and then all computers have them.
 - Without the server, all files that are on this computer still open, and changes wait here. They go to the server when it is back. If another computer changed the same file, both stay.
 - A new drive on the server comes to all computers that selected "all", without a new invite. Drives without access are not in the list, not even their names.
 - A drive with a password closes after 8 hours (`password --hours`), when farfold stops, and when you lock the screen (Windows, and Linux desktops that tell it to systemd, such as GNOME and KDE). Its local copies, lists and waiting changes are encrypted, with a secret that needs the password too. It also opens without the server, if this computer opened it before. After 5 wrong passwords, the server makes the computer wait. On the server itself, the files are normal files.

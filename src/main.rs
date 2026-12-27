@@ -22,6 +22,7 @@ mod mount_cloud;
 #[cfg(all(windows, feature = "winfsp"))]
 mod mount_windows;
 mod guard;
+mod guide;
 mod inodes;
 mod names;
 #[cfg(any(target_os = "macos", test))]

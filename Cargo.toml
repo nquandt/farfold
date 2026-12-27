@@ -1,6 +1,6 @@
 [package]
 name = "farfold"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Folders of one computer, as drives on your others"
 license = "MIT OR Apache-2.0"

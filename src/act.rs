@@ -19,7 +19,7 @@ pub fn home() -> Result<PathBuf> {
 /// The folder for all drives. Drives must not hide files, so it is new or empty.
 pub fn new_parent(at: PathBuf) -> Result<PathBuf> {
     std::fs::create_dir_all(&at).with_context(|| format!("cannot make the folder {}", at.display()))?;
-    if std::fs::read_dir(&at).with_context(|| format!("cannot open {}", at.display()))?.next().is_some() {
+    if std::fs::read_dir(&at).with_context(|| format!("cannot open {}", at.display()))?.flatten().any(|f| !crate::guide::ours(&f.path())) {
         bail!("{} is not empty. Select a new or an empty folder", at.display());
     }
     Ok(at)

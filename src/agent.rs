@@ -10,6 +10,7 @@ use crate::net::{Link, Net, Node, Now};
 use crate::proto::Offer;
 use crate::state::{self, Client, Dir, Ticket, now};
 use crate::control;
+use crate::guide;
 use crate::keys::Keys;
 use crate::local::Local;
 use crate::lock;
@@ -139,6 +140,8 @@ pub fn run(net: &Net, dir: &Dir, stop: &AtomicBool) -> Result<()> {
     let mut protected: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut watchers: BTreeMap<EndpointId, Watcher> = BTreeMap::new();
     let mut told = Instant::now() - Duration::from_secs(60);
+    // The folder that has our file for AI agents.
+    let mut guided: Option<PathBuf> = None;
     while !stop.load(Ordering::Relaxed) {
         match dir.client() {
             Ok(c) => {
@@ -208,6 +211,15 @@ pub fn run(net: &Net, dir: &Dir, stop: &AtomicBool) -> Result<()> {
                             _ => keep,
                         };
                         v.sync.set_keep(keep);
+                    }
+                }
+                if guided != c.parent {
+                    if let Some(old) = guided.take() {
+                        guide::remove(&old);
+                    }
+                    if let Some(p) = c.parent.as_ref().filter(|p| p.is_dir()) {
+                        guide::write(p);
+                        guided = Some(p.clone());
                     }
                 }
             }
