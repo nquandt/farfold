@@ -14,21 +14,26 @@ This is an early version. Keep a backup of important files.
 
 ## Install
 
-Linux with x86-64, systemd and FUSE 3 (the package `fuse3`).
-
-The computer with the files (put in the user that owns them):
+**The computer with the files** must run Linux (x86-64, systemd). Put in the user that owns the files:
 
 ```sh
 curl -fsSL https://github.com/nquandt/farfold/releases/latest/download/install.sh | sudo sh -s -- --server --user "$USER"
 ```
 
-The other computers, as a normal user:
+**The other computers.** Linux (x86-64, systemd and the package `fuse3`) or a Mac with Apple silicon, as a normal user:
 
 ```sh
 curl -fsSL https://github.com/nquandt/farfold/releases/latest/download/install.sh | sh
 ```
 
-There is no download for Windows and macOS yet.
+Windows 10 or 11 (64-bit), in PowerShell:
+
+```powershell
+irm https://github.com/nquandt/farfold/releases/latest/download/install.ps1 | iex
+```
+
+No driver is necessary on a Mac or on Windows. The programs have no paid signature, so Windows or macOS can show a warning.
+To install a new version, start the same line again. To remove farfold: `farfold service uninstall`.
 
 ## Use
 
@@ -46,9 +51,21 @@ farfold join <invite>
 ```
 
 The drives are then in `~/share`, or in the folder that you chose in the installation.
+
+The page with files, previews and settings is always at http://127.0.0.1:7447 (on the computer with the files: port 7448).
+`farfold ui` opens it the first time. In its settings you can set a password, and then a browser needs only that.
+
 `farfold --help` shows all commands.
 
 ## Licence
 
 The source of farfold is not public. There is no warranty of any kind.
 The software inside it and its licences: [THIRD-PARTY.txt](THIRD-PARTY.txt)
+
+## Good to know
+
+- On Windows, the drives are folders like those of OneDrive. A file downloads completely when a program needs all of it.
+- Windows and Mac computers can open drives, but not share folders yet.
+- When two computers change the same file at the same time, both versions stay.
+- The files on the computer that shares them are normal files. A password for a drive is a lock, not an encryption of these files.
+- Computers find each other through public servers of [n0](https://n0.computer). These see keys, IP addresses and the amount of data, not the contents.
