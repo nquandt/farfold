@@ -81,7 +81,9 @@ pub enum Request {
     ReadOpen { id: Id, offset: u64, len: u32 },
     /// The time that the file gets when it is saved.
     Time { id: Id, mtime: i64 },
-    /// Makes the change visible for all. `disk`: and waits until it is on the disk.
+    /// Makes the change visible for all. `disk`: and waits until it is on the disk. With `ALL` as `id`:
+    /// waits until all changes that were done before are on the disk, and says `Stored`. Servers before
+    /// 0.3.1 do not know it, and say `Lost`.
     Save { id: Id, disk: bool },
     /// The end of the change. `keep`: save it first. If not, the old file stays.
     End { id: Id, keep: bool },
@@ -133,6 +135,7 @@ pub struct Offer {
 }
 
 pub type Id = [u8; 16];
+pub const ALL: Id = [0; 16];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Response {
@@ -162,6 +165,9 @@ pub enum Response {
     Places(Vec<(String, String)>),
     /// The answer has only the newest files, but `count` and `size` are for all.
     Trash { files: Vec<Old>, count: u64, size: u64 },
+    /// `run` is another one after each start of the server, and if its disk was away. Changes that it
+    /// did under another `run` can be lost.
+    Stored { run: Id },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

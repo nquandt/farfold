@@ -52,7 +52,9 @@ farfold status
 - `README.md` and `readme.md` are one file, on all systems. The name keeps the letters that it got. On Linux, a rename that changes only the case needs two steps.
 - When a program gets an error in the middle of a write, for example in a long outage, its half of the file never replaces the old one.
 - On a full disk, the oldest old versions go before their 30 days.
-- A normal save does not wait for the disk of the server. It is there about 5 seconds later. `fsync` waits.
+- On Linux, the service can use 1 GB of memory at most. Normal is 20 to 150 MB. Above 800 MB the system makes it slower and takes its file cache first. At 1 GB it starts again; no change that waits gets lost.
+- A change that you make without a connection stays on your computer until the server says that it is on its disk. If the server starts again before that, the change goes one more time.
+- With a connection, a save goes directly to the server, and the server puts it on its disk within about 5 seconds. A power cut of the server in that time can lose it, as on any computer. `fsync` waits. With cloud storage, the disk is the cloud.
 - Locks between computers do not exist. Links, owners and permissions of Linux do not exist, only `chmod +x`.
 - The kernel keeps all paths in the folder (`openat2`). All that depends on the system is in `src/disk`. Links, pipes, sockets and devices are not shown.
 - Each file has a version. A read names the version that it wants. A save compares it too.

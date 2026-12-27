@@ -233,6 +233,15 @@ impl Remote {
     }
 
     /// A request that changes something.
+    /// Waits until all changes are on the disk of the server. `None`: an old server, that cannot say it.
+    pub fn store(&self) -> Result<Option<Id>, Fault> {
+        match self.change(Request::Save { id: ALL, disk: true }) {
+            Ok(Response::Stored { run }) => Ok(Some(run)),
+            Err(Fault::Lost) => Ok(None),
+            Ok(_) => Err(Fault::BadVersion),
+            Err(e) => Err(e),
+        }
+    }
     pub fn change(&self, q: Request) -> Result<Response, Fault> {
         self.change_with(q, &[])
     }

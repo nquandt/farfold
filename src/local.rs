@@ -57,11 +57,44 @@ impl Job {
             Job::MakeDir { .. } => None,
         }
     }
+    /// The names that it needs, the same for all computers.
+    fn names(&self) -> Vec<String> {
+        let mut all = vec![crate::proto::name_key(self.path())];
+        if let Job::Rename { to, .. } = self {
+            all.push(crate::proto::name_key(to));
+        }
+        all
+    }
     pub fn path(&self) -> &str {
         match self {
             Job::Put(p) => &p.path,
             Job::MakeDir { path } | Job::Remove { path, .. } | Job::Set { path, .. } => path,
             Job::Rename { from, .. } => from,
+        }
+    }
+}
+
+/// The jobs of a group. If all of them go again in the same order, the result is the same. So no name can
+/// be there two times, and no folder together with something in it. Only a new folder can.
+#[derive(Default)]
+struct Group {
+    /// True: a new folder.
+    names: HashMap<String, bool>,
+    /// The folders around the names.
+    around: HashSet<String>,
+}
+impl Group {
+    fn fits(&self, j: &Job) -> bool {
+        j.names().iter().all(|n| {
+            !self.names.contains_key(n) && !self.around.contains(n) && n.match_indices('/').all(|(i, _)| self.names.get(&n[..i]).is_none_or(|new| *new))
+        })
+    }
+    /// `sent`: it is on the server. If not, nothing that needs its names can go before it.
+    fn add(&mut self, j: &Job, sent: bool) {
+        for n in j.names() {
+            self.around.extend(n.match_indices('/').map(|(i, _)| n[..i].to_string()));
+            let new = sent && matches!(j, Job::MakeDir { .. });
+            self.names.entry(n).and_modify(|o| *o &= new).or_insert(new);
         }
     }
 }
@@ -854,22 +887,34 @@ impl Local {
         const SMALL: u64 = 4 << 20;
         let q = &mut *self.q.lock().unwrap();
         let mut out: Vec<(i64, Job)> = vec![];
-        let (mut names, mut size) = (HashSet::new(), 0);
-        for (n, j) in &q.jobs {
+        let (mut group, mut size) = (Group::default(), 0);
+        for (n, j) in q.jobs.iter().take(5000) {
+            // It is on the server, but maybe not on its disk.
+            if q.busy.contains(n) {
+                group.add(j, true);
+                continue;
+            }
+            // It must wait for that. Many programs write a new file and then rename it, so the other
+            // files do not wait with it.
+            if !group.fits(j) {
+                group.add(j, false);
+                continue;
+            }
             let small = matches!(j, Job::Put(p) if p.size <= SMALL);
             if let Job::Put(p) = j {
                 size += p.size;
             }
-            if !out.is_empty() && (!small || size > 4 * SMALL || !names.insert(crate::proto::name_key(j.path()))) {
+            if !out.is_empty() && (!small || size > 4 * SMALL) {
                 break;
             }
-            names.insert(crate::proto::name_key(j.path()));
+            // In one batch, all go at the same time.
+            group.add(j, false);
             out.push((*n, j.clone()));
             if !small || out.len() >= MANY {
                 break;
             }
         }
-        q.busy = out.iter().map(|j| j.0).collect();
+        q.busy.extend(out.iter().map(|j| j.0));
         out
     }
     /// It did not work now. It can change again.
@@ -890,7 +935,7 @@ impl Local {
         self.q.lock().unwrap().live.contains(stage)
     }
 
-    /// The server has it. `now`: the version there, for a change of a file.
+    /// The server has it on its disk. `now`: the version there, for a change of a file.
     pub fn done(&self, n: i64, now: Option<(FileVersion, FileVersion)>) -> Result<(), Fault> {
         let q = &mut *self.q.lock().unwrap();
         q.busy.remove(&n);
@@ -1098,6 +1143,47 @@ mod tests {
         // The same name for all computers.
         assert_eq!(names(&next()), "e");
         assert_eq!(l.pending(), 1);
+    }
+
+    #[test]
+    fn what_needs_a_sent_change_waits_until_it_is_stored() {
+        let t = tempfile::tempdir().unwrap();
+        let l = local(t.path());
+        l.save_list("", &Arc::new(vec![]), 0);
+        let put = |name: &str| {
+            let id = crate::edit::new_id();
+            Stage::new(&l.stage_path(&id), &l.shelf, 0).unwrap();
+            l.bring(name, None, id, file("x", 9).attr).unwrap();
+        };
+        let next = || l.next().iter().map(|(n, j)| (*n, j.path().to_string())).collect::<Vec<_>>();
+        let names = |b: &[(i64, String)]| b.iter().map(|j| j.1.clone()).collect::<Vec<_>>().join(" ");
+        // As rsync does it.
+        put("t1");
+        let first = next();
+        assert_eq!(names(&first), "t1");
+        l.rename("t1", "f1", true).unwrap();
+        l.make_dir("d").unwrap();
+        put("d/x");
+        put("T1");
+        put("other");
+        // The rename needs t1, and the new T1 needs the rename. The folder does not wait, and it can
+        // get files before it is stored.
+        let dir = next();
+        assert_eq!(names(&dir), "d");
+        let files = next();
+        assert_eq!(names(&files), "d/x other");
+        assert_eq!(names(&next()), "");
+        // The server lost all of it: the same again, in the same order.
+        for (n, _) in first.iter().chain(&dir).chain(&files) {
+            l.put_back(*n);
+        }
+        assert_eq!(names(&next()), "t1");
+        assert_eq!(names(&next()), "d");
+        assert_eq!(names(&next()), "d/x other");
+        l.done(first[0].0, None).unwrap();
+        assert_eq!(names(&next()), "t1", "the rename");
+        assert_eq!(names(&next()), "");
+        assert_eq!(l.pending(), 5);
     }
 
     #[test]

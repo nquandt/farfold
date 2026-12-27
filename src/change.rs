@@ -12,7 +12,7 @@ use crate::proto::*;
 use crate::server::{Answer, OWN, Share, attr, version};
 use crate::state::now;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,14 @@ pub struct Changes {
     names: Mutex<HashMap<String, Last>>,
     /// Something is not on the disk yet.
     dirty: AtomicBool,
+    /// How many times `store` began, and how the last one ended.
+    stores: AtomicU64,
+    stored: Mutex<Option<Fault>>,
+}
+impl Changes {
+    pub fn forget_done(&self) {
+        self.done.lock().unwrap().clear();
+    }
 }
 
 /// The last save of a path.
@@ -208,6 +216,14 @@ impl Share {
                 o.file.lock().unwrap().mtime = Some(mtime);
                 Ok(Response::Done)
             }
+            Request::Save { id: ALL, .. } => {
+                // A slow disk, from the moment that this file is there.
+                #[cfg(test)]
+                while self.root().meta("hold-the-disk").is_ok() && self.root().meta_in("d/small").is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                self.store().map(|run| Response::Stored { run })
+            }
             Request::Save { id, disk } => {
                 let o = self.get(who, id)?;
                 let mut c = o.file.lock().unwrap();
@@ -259,6 +275,33 @@ impl Share {
     }
 
     /// Does it one time, also when the client asks again.
+    /// Everything that is done is on the disk after this. On cloud storage it takes about a second, for
+    /// one file or for hundreds, so all that ask at the same time wait for the same one.
+    fn store(&self) -> Answer<Id> {
+        let c = &self.changes;
+        let before = c.stores.load(Ordering::SeqCst);
+        let mut last = c.stored.lock().unwrap();
+        // If one began after we came, it has our changes, and it is ready now.
+        if c.stores.load(Ordering::SeqCst) == before {
+            c.stores.fetch_add(1, Ordering::SeqCst);
+            self.refresh();
+            *last = self.folder("").and_then(|f| {
+                // ZeroFS says these for a file that went away before its times were on the disk. All
+                // others are on their way.
+                f.sync_all().or_else(|e| if matches!(e, Fault::NotFound | Fault::AccessDenied) { Ok(()) } else { Err(e) })?;
+                // ZeroFS stores only for `fsync`, and then everything.
+                f.sync()
+            }).err();
+        }
+        if let Some(e) = &*last {
+            return Err(e.clone());
+        }
+        // After the work: if the disk went away in the meantime, it is another number.
+        let mut run = self.run;
+        self.root_age().to_le_bytes().iter().zip(&mut run).for_each(|(a, r)| *r ^= a);
+        Ok(run)
+    }
+
     pub fn once(&self, who: &Caller, op: Id, f: impl FnOnce() -> Answer<Response>) -> Answer<Response> {
         // Not `op` alone: another computer must not get the answer.
         let mut key = blake3::Hasher::new_keyed(&who.key);
@@ -879,13 +922,9 @@ impl Share {
         self.refresh();
         self.spread_rest();
         if self.changes.dirty.swap(false, Ordering::Relaxed)
-            && let Err(e) = self.folder("").and_then(|f| f.sync_all())
+            && let Err(e) = self.store()
         {
-            // ZeroFS says these for a file that went away before its times were on the disk. All others
-            // are on their way. The next try is without that error.
-            if !matches!(e, Fault::NotFound | Fault::AccessDenied) {
-                log!("{}: the disk did not store everything: {e}. Trying again", self.name);
-            }
+            log!("{}: the disk did not store everything: {e}. Trying again", self.name);
             self.changes.dirty.store(true, Ordering::Relaxed);
         }
         self.changes.done.lock().unwrap().retain(|_, (t, _)| t.elapsed() < AWAY);

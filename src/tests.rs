@@ -1608,6 +1608,43 @@ fn a_reader_cannot_change() {
     assert_eq!(fs::read_dir(t.real()).unwrap().count(), 1);
 }
 
+/// The server has a change, but not on its disk, and then its power goes away. It comes back without the
+/// change. No computer may forget it before that.
+#[test]
+fn a_power_cut_of_the_server_loses_no_change() {
+    let mut t = Two::new();
+    let hold = t.real().join("hold-the-disk");
+    // What its disk has after the power cut: the same old file.
+    let before = t.m.t.path().join("before");
+    fs::hard_link(t.real().join("f"), &before).unwrap();
+    sh(&t.a, "ls; cat f");
+    t.off();
+    let big: Vec<u8> = (0..6_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    fs::write(t.a.join("big"), &big).unwrap();
+    sh(&t.a, "mkdir d; echo small > d/small; echo new > .f.tmp; mv .f.tmp f");
+    // No answer about the disk from now on.
+    fs::write(&hold, "").unwrap();
+    t.on();
+    let real = t.real();
+    soon(|| fs::read(real.join("big")).is_ok_and(|b| b == big) && real.join("d/small").exists());
+    // The status is up to 3 seconds old.
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(t.waits(0), "it says that all is stored");
+    t.off();
+    fs::remove_file(real.join("big")).unwrap();
+    fs::remove_dir_all(real.join("d")).unwrap();
+    fs::rename(&before, real.join("f")).unwrap();
+    fs::remove_file(&hold).unwrap();
+    t.on();
+    soon(|| !t.waits(0));
+    assert!(fs::read(real.join("big")).unwrap() == big);
+    assert_eq!(fs::read(real.join("d/small")).unwrap(), b"small\n");
+    assert_eq!(fs::read(real.join("f")).unwrap(), b"new\n");
+    let mut all: Vec<_> = fs::read_dir(&real).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n != ".farfold").collect();
+    all.sort();
+    assert_eq!(all, ["big", "d", "f"], "no second copies");
+}
+
 /// A program saves, goes on in the same file, and then the server stops. There is only one computer
 /// that changes the file, so there must be only one file.
 #[test]

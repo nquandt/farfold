@@ -30,6 +30,9 @@ pub struct Share {
     keys: Mutex<HashMap<String, Keys>>,
     pub feed: crate::feed::Feed,
     root_age: AtomicU64,
+    /// For `Response::Stored`.
+    #[cfg(target_os = "linux")]
+    pub run: Id,
 }
 
 /// The names of a folder, by their keys.
@@ -96,7 +99,7 @@ impl Share {
         let name = name
             .or_else(|| dir.canonicalize().ok()?.file_name()?.to_str().map(String::from))
             .unwrap_or_else(|| "share".into());
-        Ok(Share { dir: dir.into(), disk: None, root: RwLock::new(Arc::new(root)), name, changes: Changes::default(), links: Default::default(), keys: Default::default(), feed: Default::default(), root_age: AtomicU64::new(0) })
+        Ok(Share { dir: dir.into(), disk: None, root: RwLock::new(Arc::new(root)), name, changes: Changes::default(), links: Default::default(), keys: Default::default(), feed: Default::default(), root_age: AtomicU64::new(0), run: crate::lock::random() })
     }
 
     pub fn place(&self) -> &Path {
@@ -128,6 +131,8 @@ impl Share {
             log!("{}: the folder is a new one", self.name);
             *self.root.write().unwrap() = Arc::new(new);
             self.forget_links();
+            // The answers from before are not true any more.
+            self.changes.forget_done();
             self.root_age.fetch_add(1, Ordering::SeqCst);
         }
     }

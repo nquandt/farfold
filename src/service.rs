@@ -66,7 +66,7 @@ mod linux {
             copy(&bin)?;
             let unit = home()?.join(".config/systemd/user/farfold.service");
             std::fs::create_dir_all(unit.parent().unwrap())?;
-            std::fs::write(&unit, "[Unit]\nDescription=farfold drives\nStartLimitIntervalSec=0\n\n[Service]\nExecStart=%h/.local/bin/farfold run\nRestart=always\nRestartSec=5\nTimeoutStopSec=20\n\n[Install]\nWantedBy=default.target\n")?;
+            std::fs::write(&unit, "[Unit]\nDescription=farfold drives\nStartLimitIntervalSec=0\n\n[Service]\nExecStart=%h/.local/bin/farfold run\nRestart=always\nRestartSec=5\nTimeoutStopSec=20\nMemoryHigh=800M\nMemoryMax=1G\n\n[Install]\nWantedBy=default.target\n")?;
             command("systemctl", &["--user", "daemon-reload"])?;
             command("systemctl", &["--user", "enable", "farfold.service"])?;
             command("systemctl", &["--user", "restart", "farfold.service"])?;
@@ -84,7 +84,7 @@ mod linux {
         copy(Path::new("/usr/local/bin/farfold"))?;
         command("install", &["-d", "-m", "700", "-o", &user, "-g", &format!("{}", group(&user)?), SYSTEM_DIR])?;
         // Not DynamicUser or RestrictSUIDSGID: they block `openat2`.
-        std::fs::write("/etc/systemd/system/farfold.service", format!("[Unit]\nDescription=farfold shares\nWants=network-online.target\nAfter=network-online.target\nStartLimitIntervalSec=0\n\n[Service]\nUser={user}\nExecStart=/usr/local/bin/farfold --dir {SYSTEM_DIR} serve\nRestart=always\nRestartSec=5\nTimeoutStopSec=20\nProtectSystem=full\nUMask=0007\nPrivateTmp=yes\nNoNewPrivileges=yes\nCapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\nLockPersonality=yes\n\n[Install]\nWantedBy=multi-user.target\n"))?;
+        std::fs::write("/etc/systemd/system/farfold.service", format!("[Unit]\nDescription=farfold shares\nWants=network-online.target\nAfter=network-online.target\nStartLimitIntervalSec=0\n\n[Service]\nUser={user}\nExecStart=/usr/local/bin/farfold --dir {SYSTEM_DIR} serve\nRestart=always\nRestartSec=5\nTimeoutStopSec=20\nMemoryHigh=800M\nMemoryMax=1G\nProtectSystem=full\nUMask=0007\nPrivateTmp=yes\nNoNewPrivileges=yes\nCapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\nLockPersonality=yes\n\n[Install]\nWantedBy=multi-user.target\n"))?;
         command("systemctl", &["daemon-reload"])?;
         command("systemctl", &["enable", "farfold.service"])?;
         command("systemctl", &["restart", "farfold.service"])?;

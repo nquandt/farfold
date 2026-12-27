@@ -103,35 +103,105 @@ pub fn start(v: &Arc<Vfs>, l: Arc<Local>) {
 
 // ---- the changes ----
 
+/// Jobs that the server did, but that are maybe not on its disk. A power cut there would lose them, so
+/// they and their bytes stay here until the server says that it stored them.
+#[derive(Default)]
+struct Held {
+    jobs: Vec<(i64, Moved, String)>,
+    bytes: u64,
+    since: Option<Instant>,
+    /// The `run` of the server before these jobs. The inner `None`: an old server, that cannot say it.
+    run: Option<Option<Id>>,
+}
+/// Then farfold asks for the disk also if there is more to send. It takes a second or more.
+const HELD: (usize, u64, Duration) = (500, 512 << 20, Duration::from_secs(5));
+
+impl Held {
+    fn full(&self) -> bool {
+        self.jobs.len() >= HELD.0 || self.bytes >= HELD.1 || self.since.is_some_and(|s| s.elapsed() > HELD.2)
+    }
+    fn put_back(&mut self, l: &Local) {
+        self.jobs.drain(..).for_each(|j| l.put_back(j.0));
+        (self.bytes, self.since) = (0, None);
+    }
+    fn store(&mut self, v: &Arc<Vfs>, l: &Local) -> Result<(), Fault> {
+        let now = match v.remote().store() {
+            Ok(r) => Some(r),
+            // Maybe it works later, and then nothing has to go again.
+            Err(f @ Fault::Offline(_)) => return Err(f),
+            Err(f) => {
+                self.put_back(l);
+                return Err(f);
+            }
+        };
+        if self.run != now {
+            if !self.jobs.is_empty() {
+                log!("the server started again. {} changes go to it one more time", self.jobs.len());
+            }
+            self.run = now;
+            self.put_back(l);
+            return Ok(());
+        }
+        (self.bytes, self.since) = (0, None);
+        let mut paths = vec![];
+        while let Some((n, moved, path)) = self.jobs.pop() {
+            if let Err(e) = l.done(n, moved) {
+                l.put_back(n);
+                self.put_back(l);
+                return Err(e);
+            }
+            paths.push(path);
+        }
+        if l.pending() == 0 && !paths.is_empty() {
+            v.forget_all();
+            v.sync.news(false, &paths);
+        }
+        Ok(())
+    }
+}
+
 fn sender(weak: &Weak<Vfs>, l: &Local) {
     let mut told = None;
+    let mut held = Held::default();
     loop {
         if l.pending() == 0 {
             l.wait(Duration::from_secs(1));
         }
         let Some(v) = weak.upgrade() else { return };
-        let jobs = l.next();
-        let (next, bad) = (AtomicUsize::new(0), Mutex::new(None));
-        std::thread::scope(|t| {
-            for _ in 0..TOGETHER.min(jobs.len()) {
-                t.spawn(|| {
-                    while let Some((n, job)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if bad.lock().unwrap().is_some() {
-                            l.put_back(*n);
-                            continue;
-                        }
-                        let r = send(&v, l, *n, job).and_then(|now| l.done(*n, now));
-                        if let Err(e) = r {
-                            l.put_back(*n);
-                            bad.lock().unwrap().get_or_insert((e, job.path().to_string()));
-                        } else if l.pending() == 0 {
-                            v.forget_all();
-                            v.sync.news(false, &[job.path().to_string()]);
-                        }
-                    }
-                });
+        if l.pending() == 0 {
+            continue;
+        }
+        let mut bad = Mutex::new(None);
+        let jobs = if held.full() || held.run.is_none() { vec![] } else { l.next() };
+        if jobs.is_empty() {
+            if let Err(e) = held.store(&v, l) {
+                *bad.get_mut().unwrap() = Some((e, "a change".to_string()));
             }
-        });
+        } else {
+            let (next, sent) = (AtomicUsize::new(0), Mutex::new(vec![]));
+            std::thread::scope(|t| {
+                for _ in 0..TOGETHER.min(jobs.len()) {
+                    t.spawn(|| {
+                        while let Some((n, job)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            if bad.lock().unwrap().is_some() {
+                                l.put_back(*n);
+                                continue;
+                            }
+                            match send(&v, l, *n, job) {
+                                Ok(moved) => sent.lock().unwrap().push((*n, moved, job.path().to_string())),
+                                Err(e) => {
+                                    l.put_back(*n);
+                                    bad.lock().unwrap().get_or_insert((e, job.path().to_string()));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            held.jobs.append(&mut sent.into_inner().unwrap());
+            held.bytes += jobs.iter().map(|j| if let Job::Put(p) = &j.1 { p.size } else { 0 }).sum::<u64>();
+            held.since.get_or_insert_with(Instant::now);
+        }
         let Some((e, path)) = bad.into_inner().unwrap() else {
             told = None;
             continue;
