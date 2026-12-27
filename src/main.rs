@@ -456,7 +456,7 @@ fn ignore_list(dir: &Dir, edit: bool, git: Option<String>) -> Result<()> {
         let s = control::call(dir, "stays", &serde_json::json!({ "drive": n })).unwrap_or_default();
         for p in s["stays"].as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
             let p = below(&at, p);
-            println!("{}{}", p.display(), if p.join(".git").exists() { not_pushed(&p) } else { "" });
+            println!("{}{}", p.display(), if std::fs::symlink_metadata(&p).is_err() { "   ! you do not see it: another computer deleted or renamed the folder that has it. Make that folder again, and it is back" } else if p.join(".git").exists() { not_pushed(&p) } else { "" });
             any = true;
         }
     }
