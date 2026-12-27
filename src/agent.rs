@@ -148,6 +148,7 @@ pub fn run(net: &Net, dir: &Dir, stop: &AtomicBool) -> Result<()> {
     let mut told = Instant::now() - Duration::from_secs(60);
     // The folder that has our file for AI agents.
     let mut guided: Option<PathBuf> = None;
+    let mut skilled: Option<(Instant, Option<PathBuf>)> = None;
     while !stop.load(Ordering::Relaxed) {
         match dir.client() {
             Ok(c) => {
@@ -219,6 +220,14 @@ pub fn run(net: &Net, dir: &Dir, stop: &AtomicBool) -> Result<()> {
                         };
                         v.sync.set_keep(keep);
                     }
+                }
+                // Again each minute: another agent program can come later. Tests must not touch the real home folder.
+                let parent = c.parent.clone().filter(|_| !c.no_skill);
+                if !cfg!(test) && skilled.as_ref().is_none_or(|(at, p)| *p != parent || at.elapsed() > Duration::from_secs(60)) {
+                    if let Some(home) = crate::skill::home() {
+                        crate::skill::set(&home, parent.as_deref());
+                    }
+                    skilled = Some((Instant::now(), parent));
                 }
                 if guided != c.parent {
                     if let Some(old) = guided.take() {

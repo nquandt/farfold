@@ -98,6 +98,9 @@ pub struct Client {
     /// Never send files through a relay.
     #[serde(default)]
     pub direct_only: bool,
+    /// No skill for the AI agents of this person.
+    #[serde(default)]
+    pub no_skill: bool,
     /// Programs that may load as much as they want.
     #[serde(default)]
     pub allowed: std::collections::BTreeSet<String>,

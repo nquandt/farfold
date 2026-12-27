@@ -126,12 +126,19 @@ mod linux {
             command("systemctl", &["--user", "disable", "--now", "farfold.service"])?;
             std::fs::remove_file(home()?.join(".config/systemd/user/farfold.service"))?;
             command("systemctl", &["--user", "daemon-reload"])?;
+            no_skill();
             for f in app_files()? {
                 let _ = std::fs::remove_file(f);
             }
             println!("The service is gone. The settings and the keys stay");
         }
         Ok(())
+    }
+}
+
+fn no_skill() {
+    if let Some(home) = crate::skill::home() {
+        crate::skill::set(&home, None);
     }
 }
 
@@ -233,6 +240,7 @@ mod mac {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        no_skill();
         println!("The service is gone. The settings and the keys stay");
         Ok(())
     }
@@ -350,6 +358,7 @@ mod windows {
         let s = m.open_service(NAME, ServiceAccess::ALL_ACCESS).context("the service is not installed")?;
         stop(&s)?;
         s.delete()?;
+        no_skill();
         let _ = command("powershell", &["-NoProfile", "-NonInteractive", "-Command", NO_APP]);
         println!("The service is gone. The settings and the keys stay in {}", windows_service_dir().display());
         Ok(())

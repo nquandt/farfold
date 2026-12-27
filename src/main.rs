@@ -23,6 +23,7 @@ mod mount_cloud;
 mod mount_windows;
 mod guard;
 mod guide;
+mod skill;
 #[allow(dead_code)]
 mod here;
 mod stay;
@@ -209,6 +210,8 @@ enum Command {
     Lock { drive: String },
     /// Show or change the folder that has all drives
     Folder { path: Option<PathBuf> },
+    /// The skill that tells the AI agents of this computer how to work in the drives: `on` or `off`
+    Skill { set: String },
     /// Move a drive to another letter or folder
     Drive { share: String, at: PathBuf },
     /// Always keep a folder or file on this computer, so that it opens without the server.
@@ -698,6 +701,20 @@ fn run() -> Result<()> {
         Command::Use { drive, at, name } => {
             let (computer, at) = act::open(&dir, &drive, at.map(place).transpose()?, name)?;
             println!("{drive} of {computer} is at {}", at.display());
+            say_if_stopped(&dir);
+            Ok(())
+        }
+        Command::Skill { set } => {
+            let off = match &*set {
+                "on" => false,
+                "off" => true,
+                _ => bail!("farfold skill on, or farfold skill off"),
+            };
+            dir.change_client(|c| {
+                c.no_skill = off;
+                Ok(())
+            })?;
+            println!("{}", if off { "AI agents get no skill from farfold now" } else { "The AI agents on this computer get the skill in a moment" });
             say_if_stopped(&dir);
             Ok(())
         }
