@@ -1,6 +1,6 @@
 [package]
 name = "farfold"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 description = "Folders of one computer, as drives on your others"
 license = "MIT OR Apache-2.0"
@@ -13,6 +13,7 @@ publish = false
 winfsp = ["dep:winfsp", "dep:winfsp-sys"]
 
 [dependencies]
+globset = { version = "0.4", default-features = false }
 anyhow = "1"
 blake3 = "1"
 data-encoding = "2"
@@ -36,13 +37,15 @@ zeroize = "1"
 fs4 = "1.1.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["fs", "process", "thread", "event"] }
 fuser = "0.23"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process", "thread", "event"] }
 
 [target.'cfg(windows)'.dependencies]
 winfsp = { version = "0.13.3", optional = true }
 winfsp-sys = { version = "0.12.2", optional = true }
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_CloudFilters", "Win32_Storage_FileSystem", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_System_Threading"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_CloudFilters", "Win32_Storage_FileSystem", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_System_Threading"] }
 windows-service = "0.8.1"
 
 [target.'cfg(windows)'.build-dependencies]

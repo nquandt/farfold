@@ -1,10 +1,11 @@
 //! A file that a program on this computer changes. All programs here see the changes at once.
 //! The others see them after the save.
+use crate::here::Here;
 use crate::client::Remote;
 use crate::local::Local;
 use crate::proto::*;
 use crate::stage::Stage;
-use crate::vfs::{BLOCK, Vfs};
+use crate::vfs::{BLOCK, Vfs, join};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,6 +40,8 @@ pub struct Edit {
     pub id: Id,
     now: Mutex<Now>,
     changed: Condvar,
+    /// The file is only on this computer. Then all goes directly to it.
+    here: Option<std::fs::File>,
 }
 
 struct Now {
@@ -127,7 +130,20 @@ impl Edit {
                 gone: false,
             }),
             changed: Condvar::new(),
+            here: None,
         })
+    }
+
+    fn of_here(path: &Arc<Spot>, attr: Attr, f: std::fs::File) -> Arc<Self> {
+        let mut e = Self::new(path, attr, false, new_id());
+        Arc::get_mut(&mut e).unwrap().here = Some(f);
+        e
+    }
+
+    /// The file is only on this computer.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn is_here(&self) -> bool {
+        self.here.is_some()
     }
 
     pub fn path(&self) -> Arc<str> {
@@ -334,6 +350,10 @@ impl Edit {
 
     /// None as the place: at the end of the file.
     pub fn write(self: &Arc<Self>, v: &Vfs, at: Option<u64>, data: &[u8]) -> Result<Attr, Fault> {
+        if let Some(f) = &self.here {
+            let r = at.map_or_else(|| f.metadata().map(|m| m.len()), Ok).and_then(|at| crate::here::write_at(f, data, at));
+            return r.and_then(|_| Ok(crate::here::attr(&f.metadata()?))).map_err(crate::here::fault);
+        }
         let r = match self.write_it(v, at, data) {
             // The stage has the bytes already.
             Err(Fault::Offline(_) | Fault::Lost) if self.begun() && self.go_away(v).is_ok() => Ok(self.now.lock().unwrap().attr),
@@ -343,6 +363,9 @@ impl Edit {
     }
 
     pub fn resize(self: &Arc<Self>, v: &Vfs, size: u64) -> Result<Attr, Fault> {
+        if let Some(f) = &self.here {
+            return f.set_len(size).and_then(|_| Ok(crate::here::attr(&f.metadata()?))).map_err(crate::here::fault);
+        }
         let r = match self.resize_it(v, size) {
             Err(Fault::Offline(_) | Fault::Lost) if self.begun() && self.go_away(v).is_ok() => self.resize_it(v, size),
             r => r,
@@ -446,6 +469,9 @@ impl Edit {
 
     /// None if there is no change: then the normal way is faster.
     pub fn read(self: &Arc<Self>, v: &Vfs, at: u64, len: u32) -> Option<Result<Vec<u8>, Fault>> {
+        if let Some(f) = &self.here {
+            return Some(crate::here::read(f, at, len));
+        }
         let n = self.now.lock().unwrap();
         if !n.begun {
             return None;
@@ -491,6 +517,9 @@ impl Edit {
 
     /// `disk`: a program asked for it with `fsync`. If not, only when there are bytes.
     pub fn save(self: &Arc<Self>, v: &Vfs, disk: bool) -> Result<Option<Attr>, Fault> {
+        if let Some(f) = &self.here {
+            return if disk { f.sync_all().map(|_| None).map_err(crate::here::fault) } else { Ok(None) };
+        }
         match self.save_it(v, disk) {
             Err(Fault::Offline(_) | Fault::Lost) if self.begun() && self.go_away(v).is_ok() => self.save_it(v, disk),
             r => r,
@@ -659,7 +688,10 @@ impl Vfs {
             let mut all = self.edits();
             let old = all.iter().find(|e| &*e.path() == path && !e.is_gone()).cloned();
             let Some(e) = old else {
-                let e = Edit::new(&self.spot(path), a, false, new_id());
+                let e = match self.here().and_then(|h| h.open_file(path, true)) {
+                    Some(f) => Edit::of_here(&self.spot(path), a, f?),
+                    None => Edit::new(&self.spot(path), a, false, new_id()),
+                };
                 all.push(e.clone());
                 return Ok(e);
             };
@@ -678,7 +710,110 @@ impl Vfs {
         }
     }
 
+    /// True if this new file or folder stays here. A new root is then in the list.
+    fn stays(&self, path: &str, dir: bool) -> Result<bool, Fault> {
+        let Some(h) = self.here() else { return Ok(false) };
+        if h.is_free(path) {
+            return Ok(false);
+        }
+        if h.place(path).is_some() {
+            return Ok(true);
+        }
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let rules = h.rules.read().unwrap();
+        // A folder that is on the server stays there, with all that is in it.
+        if rules.stays(path, dir, &|d| self.list(d).map(|l| l.iter().map(|e| e.name.clone()).collect()).unwrap_or_default()) == Some(path) {
+            if self.find(path).is_ok() {
+                return Ok(false);
+            }
+            h.add(path)?;
+            return Ok(true);
+        }
+        if rules.turns(parent, name) {
+            // A new git project: its folder is on the server already, but it is empty.
+            if self.list(parent)?.is_empty() {
+                self.remove(parent, true)?;
+                let at = h.add(parent)?;
+                std::fs::create_dir(at).map_err(crate::here::fault)?;
+                self.forget_all();
+                return Ok(true);
+            }
+            self.note(format!("{parent} is a git project, and it goes to the server because it had files before. To keep it only here: farfold local"));
+        }
+        Ok(false)
+    }
+
+    /// Cargo and others make a folder with another name, put a little file in it, and then give it its real
+    /// name. If a rule has that name, the folder comes here. Only for such a new and nearly empty one: all
+    /// else that is on the server stays there.
+    fn comes_here(&self, h: &Here, from: &str, to: &str) -> Result<bool, Fault> {
+        const FEW: usize = 8;
+        const LITTLE: u64 = 64 << 10;
+        const NEW: i64 = 60_000_000_000;
+        let names = |d: &str| self.list(d).map(|l| l.iter().map(|e| e.name.clone()).collect()).unwrap_or_default();
+        if h.rules.read().unwrap().stays(to, true, &names) != Some(to) || h.is_in(from) || self.find(from)?.1.kind != Kind::Dir || self.find(to).is_ok() {
+            return Ok(false);
+        }
+        let l = self.list(from)?;
+        let new = |a: &Attr| (time_now() - a.mtime).abs() < NEW;
+        let inside = format!("{from}/");
+        if l.len() > FEW || !new(&self.stat(from)?) || l.iter().any(|e| e.attr.kind != Kind::File || e.attr.size > LITTLE || !new(&e.attr)) || self.edits().iter().any(|e| e.path().starts_with(&inside)) {
+            return Ok(false);
+        }
+        let part = h.part()?;
+        let r = (|| {
+            std::fs::create_dir(&part).map_err(crate::here::fault)?;
+            for e in l.iter() {
+                let p = join(from, &e.name);
+                let d = self.read(&self.open(&p)?, 0, LITTLE as u32)?;
+                let at = part.join(&e.name);
+                std::fs::write(&at, d).and_then(|_| crate::here::set(&at, Some(e.attr.mtime), Some(e.attr.exec))).map_err(crate::here::fault)?;
+            }
+            h.adopt(to, &part)
+        })();
+        if let Err(e) = r {
+            crate::here::erase(&part);
+            return Err(e);
+        }
+        for e in l.iter() {
+            self.remove(&join(from, &e.name), false)?;
+        }
+        self.remove(from, true)?;
+        self.move_spots(from, to);
+        self.forget_all();
+        Ok(true)
+    }
+
+    /// After a new thing here: a root without a file must not stay in the list.
+    fn made_here<T>(&self, path: &str, r: Option<Result<T, Fault>>) -> Result<T, Fault> {
+        let r = r.unwrap_or(Err(Fault::NotFound));
+        if let Some(h) = self.here().filter(|h| r.is_err() && h.find(path).is_some_and(|f| f == Err(Fault::NotFound)) && h.is_root(path)) {
+            h.drop_root(path)?;
+        }
+        self.changed(path, None);
+        r
+    }
+
+    /// A symbolic link. Only for what stays here.
+    #[cfg(unix)]
+    pub fn make_link(&self, path: &str, to: &std::ffi::OsStr) -> Result<Attr, Fault> {
+        match self.here().and_then(|h| h.link(path, to)) {
+            Some(r) => self.made_here(path, Some(r)),
+            None => Err(Fault::AccessDenied),
+        }
+    }
+    #[cfg(unix)]
+    pub fn read_link(&self, path: &str) -> Result<std::path::PathBuf, Fault> {
+        self.here().and_then(|h| h.read_link(path)).unwrap_or(Err(Fault::BadRequest))
+    }
+
     pub fn create(&self, path: &str, exec: bool) -> Result<(Arc<Edit>, Attr), Fault> {
+        if self.stays(path, false)? {
+            let (f, a) = self.made_here(path, self.here().unwrap().create(path, exec))?;
+            let e = Edit::of_here(&self.spot(path), a, f);
+            self.edits().push(e.clone());
+            return Ok((e, a));
+        }
         let id = new_id();
         let (a, stage) = self.either(
             || if self.local().is_some_and(|l| self.here_first(l, path, 0)) { Err(Fault::Offline(String::new())) } else { match self.remote().change(Request::Begin { id, path: path.into(), new: true, exec })? {
@@ -811,6 +946,9 @@ impl Vfs {
     }
 
     pub fn make_dir(&self, path: &str) -> Result<Attr, Fault> {
+        if self.stays(path, true)? {
+            return self.made_here(path, self.here().unwrap().make_dir(path));
+        }
         let a = self.either(
             || match self.remote().change(Request::MakeDir { op: new_id(), path: path.into() })? {
                 Response::Attr(a) => {
@@ -827,6 +965,17 @@ impl Vfs {
     }
 
     pub fn remove(&self, path: &str, dir: bool) -> Result<(), Fault> {
+        if let Some(h) = self.here() {
+            if let Some(r) = h.remove(path, dir) {
+                r?;
+                self.edits().iter().filter(|e| &*e.path() == path).for_each(|e| e.delete());
+                self.changed(path, None);
+                return Ok(());
+            }
+            if dir && h.is_in(path) {
+                return Err(Fault::NotEmpty);
+            }
+        }
         self.either(|| self.remote().change(Request::Remove { op: new_id(), path: path.into(), dir, version: None, mine: vec![] }).map(|_| self.local().into_iter().for_each(|l| l.removed(path, dir))), |l| l.remove(path, dir))?;
         for e in self.edits().iter().filter(|e| &*e.path() == path) {
             e.delete();
@@ -836,6 +985,25 @@ impl Vfs {
     }
 
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), Fault> {
+        // A program saves a file with a rename, and the old one was only here. Then the new one goes to the server.
+        let old = self.here().filter(|h| replace && h.place(from).is_none() && h.is_file_root(to));
+        if let Some(h) = self.here().filter(|_| old.is_none()) {
+            if h.place(from).is_some() && h.place(to).is_none() && self.find(to).is_ok() {
+                return Err(if replace { Fault::Apart } else { Fault::Exists });
+            }
+            if h.place(from).is_none() && h.place(to).is_none() && self.comes_here(h, from, to)? {
+                return Ok(());
+            }
+            if let Some(r) = h.rename(from, to, replace) {
+                r?;
+                if from != to {
+                    self.edits().iter().filter(|e| &*e.path() == to).for_each(|e| e.delete());
+                    self.move_spots(from, to);
+                }
+                self.forget_all();
+                return Ok(());
+            }
+        }
         let file = self.either(
             || {
                 let r = self.remote().change(Request::Rename { op: new_id(), from: from.into(), to: to.into(), replace })?;
@@ -847,6 +1015,12 @@ impl Vfs {
             },
             |l| l.rename(from, to, replace).map(|_| None),
         )?;
+        if let Some(h) = old {
+            h.remove(to, false).unwrap_or(Ok(()))?;
+        }
+        if let Some(h) = self.here() {
+            h.moved(from, to)?;
+        }
         if from != to {
             for e in self.edits().iter().filter(|e| &*e.path() == to) {
                 e.delete();
@@ -865,6 +1039,9 @@ impl Vfs {
     }
 
     pub fn set(&self, path: &str, mtime: Option<i64>, exec: Option<bool>) -> Result<Attr, Fault> {
+        if let Some(r) = self.here().and_then(|h| h.set(path, mtime, exec)) {
+            return r;
+        }
         let mut open = self.edit_at(path);
         if let Some(e) = open.take_if(|e| e.ends()) {
             // The last save is nearly done. It does not take a time any more.

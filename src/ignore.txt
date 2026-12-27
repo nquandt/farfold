@@ -1,0 +1,54 @@
+# Folders and files that stay on the computer that makes them. They never go to the server.
+# This list is for all drives. A file .farfoldignore at the top of a drive adds to it.
+#
+#   name/              a folder with this name, anywhere in the drive
+#   /name/             only at the top of the drive
+#   a/ b/ if x y       only if x or y is beside it: "target" can also be a normal folder
+#   name/ with x       only if x is in it
+#   !name/             not this one: it goes to the server
+#
+# A new rule is only for new files. What is on the server stays there.
+
+# Git projects: git is the way to have them on more computers. Without this line, they go to the server.
+# */ with .git
+
+# Packages and caches, with names that nobody uses for something else
+node_modules/
+bower_components/
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.ipynb_checkpoints/
+.gradle/
+.next/
+.nuxt/
+.svelte-kit/
+.turbo/
+.parcel-cache/
+.terraform/
+.dart_tool/
+.zig-cache/
+.stack-work/
+dist-newstyle/
+cmake-build-*/
+DerivedData/
+.DS_Store
+Thumbs.db
+
+# Results of a build, only beside the file of its project
+target/ if Cargo.toml pom.xml build.sbt
+build/ if package.json pyproject.toml setup.py build.gradle build.gradle.kts CMakeLists.txt pubspec.yaml meson.build
+dist/ if package.json pyproject.toml setup.py
+out/ if package.json build.gradle build.gradle.kts
+venv/ env/ if pyproject.toml requirements.txt setup.py
+bin/ obj/ if *.csproj *.fsproj *.vbproj
+vendor/ if composer.json
+Pods/ if Podfile
+.build/ if Package.swift
+_build/ deps/ if mix.exs
+zig-out/ if build.zig
+Library/ Temp/ Obj/ Logs/ if ProjectSettings
+Binaries/ Intermediate/ DerivedDataCache/ if *.uproject

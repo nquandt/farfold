@@ -24,6 +24,8 @@ pub struct FileVersion(pub [u8; 16]);
 pub enum Kind {
     File,
     Dir,
+    /// Only for files that are not on the server: it has none.
+    Link,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +111,8 @@ pub enum Request {
     Trash,
     /// Deletes these deleted files for ever. `all`: all of them.
     Purge { ids: Vec<String>, all: bool },
+    /// The list of this server for new files that must not come to it. Servers before 0.4 do not know it.
+    Ignore,
 }
 
 /// One line of the list of old versions.
@@ -168,6 +172,8 @@ pub enum Response {
     /// `run` is another one after each start of the server, and if its disk was away. Changes that it
     /// did under another `run` can be lost.
     Stored { run: Id },
+    /// The rules for what stays on the computers.
+    Ignore(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

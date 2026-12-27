@@ -383,6 +383,11 @@ impl Dir {
     }
 
     /// Writes a file that only one program changes.
+    #[cfg(target_os = "linux")]
+    pub fn write_text(&self, file: &str, text: &str) -> Result<()> {
+        replace(&self.path(file), text.as_bytes())
+    }
+
     pub fn write<S: Serialize>(&self, file: &str, s: &S) -> Result<()> {
         replace(&self.path(file), &serde_json::to_vec_pretty(s)?)
     }

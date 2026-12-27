@@ -892,7 +892,7 @@ impl Share {
         }
         match (attr(&s).ok_or(Fault::AccessDenied)?.kind, is_dir) {
             (Kind::Dir, true) => self.in_dir(split(path).0, &dir, None, Some(name), || dir.remove_folder(name))?,
-            (Kind::File, false) => {
+            (Kind::File | Kind::Link, false) => {
                 let id = self.in_dir(split(path).0, &dir, None, Some(name), || self.keep(&mut names, &dir, path, &s, who, "deleted", true))?;
                 self.unmark(&s);
                 if let Some(g) = &group {
@@ -912,7 +912,7 @@ impl Share {
                 }
             }
             (Kind::Dir, false) => return Err(Fault::IsADirectory),
-            (Kind::File, true) => return Err(Fault::NotADirectory),
+            (Kind::File | Kind::Link, true) => return Err(Fault::NotADirectory),
         }
         names.remove(path);
         drop(names);

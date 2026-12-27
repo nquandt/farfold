@@ -387,6 +387,7 @@ impl Share {
                     l.retain(|(s, _)| *s == self.name || other(s, &None).is_ok());
                     Response::Places(l)
                 }),
+                Request::Ignore => Ok(Response::Ignore(crate::ignore::of_server())),
                 Request::Changes { epoch, since } => return self.tell(w, epoch, since, allowed),
                 Request::Hello { .. } | Request::Pair { .. } | Request::Drives { .. } | Request::Unlock { .. } => Err(Fault::BadRequest),
                 _ if !write => Err(Fault::ReadOnly),

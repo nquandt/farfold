@@ -292,6 +292,10 @@ impl Remote {
     pub fn places(&self, path: &str) -> Result<Vec<(String, String)>, Fault> {
         self.call(&Request::Places { path: path.into() }, |r, _| Ok(if let Response::Places(l) = r { Some(l) } else { None }))
     }
+    /// The rules of the server for files that stay on the computers.
+    pub fn ignore(&self) -> Result<String, Fault> {
+        self.call(&Request::Ignore, |r, _| Ok(if let Response::Ignore(t) = r { Some(t) } else { None }))
+    }
     /// The newest deleted files, and the number and size of all.
     pub fn trash(&self) -> Result<(Vec<Old>, u64, u64), Fault> {
         self.call(&Request::Trash, |r, _| Ok(if let Response::Trash { files, count, size } = r { Some((files, count, size)) } else { None }))

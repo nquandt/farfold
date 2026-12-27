@@ -746,6 +746,9 @@ impl Root {
             self.tell(format!("{rel} is only on this computer: it is a link"));
             return Ok(());
         }
+        if !h.ours() && self.only_here(rel, h.is_dir()) {
+            return Ok(());
+        }
         if h.is_dir() {
             return self.up_dir(rel, &p, &h);
         }
@@ -849,6 +852,15 @@ impl Root {
             g.age += 1;
         }
         Ok(())
+    }
+
+    /// The files of this drive are in a normal folder. So what stays here only has to be left alone.
+    fn only_here(&self, rel: &str, dir: bool) -> bool {
+        let Some(h) = self.vfs.here() else { return false };
+        let names = |d: &str| find(&self.path(d).join("*")).map(|l| l.iter().map(|c| from_windows(&c.name)).collect()).unwrap_or_default();
+        let rules = h.rules.read().unwrap();
+        // A folder that is on the server stays there, with all that is in it.
+        rules.stays(rel, dir, &names).is_some_and(|top| top == rel || !look(&self.path(top)).is_ok_and(|t| t.is_some_and(|t| t.ours())))
     }
 
     fn up_dir(&self, rel: &str, p: &Path, h: &Here) -> std::result::Result<(), Fault> {

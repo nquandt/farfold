@@ -1,4 +1,6 @@
 //! The share as the drivers see it: short caches for names, and blocks of file data in memory.
+use crate::here::Here;
+use crate::ignore::Rules;
 use crate::client::Remote;
 use crate::local::Local;
 use crate::sync::Sync;
@@ -8,7 +10,7 @@ use crate::proto::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{OnceLock, Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 /// A change on the other computer shows after this time at most (plus the time of the system).
@@ -99,6 +101,10 @@ pub struct Vfs {
     hear: Mutex<Option<Sender<(bool, Vec<String>)>>>,
     pub sync: Sync,
     pub guard: crate::guard::Guard,
+    /// What is only on this computer.
+    here: OnceLock<Arc<Here>>,
+    /// Someone changed the rules of the drive.
+    rules_old: AtomicBool,
     /// The last known top folder and space. The drive stays there when the share is offline.
     root: Mutex<Attr>,
     space: Mutex<(u64, u64)>,
@@ -110,8 +116,14 @@ pub struct Handle {
     state: Mutex<HandleState>,
     /// The program that opened it, if the system says it.
     who: Option<String>,
+    /// It is only on this computer.
+    here: Option<std::fs::File>,
 }
 impl Handle {
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn is_here(&self) -> bool {
+        self.here.is_some()
+    }
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn by(mut self, who: Option<String>) -> Self {
         self.who = who;
@@ -195,6 +207,8 @@ impl Vfs {
             hear: Default::default(),
             sync: Default::default(),
             guard: Default::default(),
+            here: OnceLock::new(),
+            rules_old: AtomicBool::new(true),
             root: Mutex::new(root),
             space: Mutex::new((1 << 40, 1 << 40)),
         }
@@ -261,6 +275,61 @@ impl Vfs {
         rx
     }
 
+    pub fn here(&self) -> Option<&Arc<Here>> {
+        self.here.get()
+    }
+
+    /// From now on, what the rules name stays on this computer, in `dir`. Not for a drive with a
+    /// password: the files in `dir` are not encrypted.
+    pub fn stay_here(self: &Arc<Self>, dir: &std::path::Path) -> std::io::Result<()> {
+        let h = Arc::new(Here::open(dir)?);
+        let saved = dir.join("rules.txt");
+        let mut texts = (std::fs::read_to_string(&saved).unwrap_or_default(), String::new());
+        *h.rules.write().unwrap() = Rules::new(&[&texts.0]).0;
+        if self.here.set(h).is_err() {
+            return Ok(());
+        }
+        self.load_rules(&mut texts, &saved);
+        let weak = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            for n in 1.. {
+                std::thread::sleep(Duration::from_secs(1));
+                let Some(v) = weak.upgrade() else { return };
+                if n % 60 == 0 || v.rules_old.load(Ordering::SeqCst) {
+                    v.load_rules(&mut texts, &saved);
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn load_rules(&self, texts: &mut (String, String), saved: &std::path::Path) {
+        self.rules_old.store(false, Ordering::SeqCst);
+        let old = texts.clone();
+        match self.remote().ignore() {
+            Ok(t) => texts.0 = t,
+            // An older server, or no connection: the last list stays.
+            Err(_) => self.rules_old.store(texts.0.is_empty() && !self.is_live(), Ordering::SeqCst),
+        }
+        let own = self.open(crate::ignore::FILE).and_then(|h| self.read(&h, 0, 256 << 10));
+        match own {
+            Ok(b) => texts.1 = String::from_utf8_lossy(&b).into(),
+            Err(Fault::NotFound) => texts.1.clear(),
+            Err(_) => {}
+        }
+        if *texts == old {
+            return;
+        }
+        let (rules, bad) = Rules::new(&[&texts.0, &texts.1]);
+        for b in bad {
+            self.note(format!("{}: {b}", crate::ignore::FILE));
+        }
+        if let Some(h) = self.here() {
+            *h.rules.write().unwrap() = rules;
+        }
+        let _ = std::fs::write(saved, &texts.0);
+    }
+
     /// The server tells us each change now.
     pub fn is_live(&self) -> bool {
         self.live.load(Ordering::SeqCst)
@@ -271,6 +340,9 @@ impl Vfs {
 
     /// Changes from other computers and programs, and also our own.
     pub fn news(&self, all: bool, paths: &[String]) {
+        if all || paths.iter().any(|p| p == crate::ignore::FILE) {
+            self.rules_old.store(true, Ordering::SeqCst);
+        }
         if all {
             return self.forget_all();
         }
@@ -498,6 +570,9 @@ impl Vfs {
     }
 
     fn find_once(&self, path: &str) -> Result<(String, Attr), Fault> {
+        if let Some(r) = self.here().and_then(|h| h.find(path)) {
+            return r;
+        }
         if let Some(a) = self.edit_at(path).and_then(|e| e.attr()) {
             return Ok((path.into(), a));
         }
@@ -559,7 +634,17 @@ impl Vfs {
     }
 
     fn list_once(&self, path: &str) -> Result<Arc<Vec<Entry>>, Fault> {
-        let l = self.list_saved(path)?;
+        if let Some(r) = self.here().and_then(|h| h.list(path)) {
+            return r.map(Arc::new);
+        }
+        let mut l = self.list_saved(path)?;
+        let own = self.here().map(|h| h.beside(path)).unwrap_or_default();
+        if !own.is_empty() {
+            let all = Arc::make_mut(&mut l);
+            all.retain(|e| !own.iter().any(|o| name_key(&o.name) == name_key(&e.name)));
+            all.extend(own);
+            all.sort_by(|a, b| a.name.cmp(&b.name));
+        }
         // The files that programs change now.
         let mut open = Vec::new();
         for e in self.edits().iter() {
@@ -646,12 +731,15 @@ impl Vfs {
 
     pub fn open(&self, path: &str) -> Result<Handle, Fault> {
         let attr = self.stat(path)?;
-        let dir = path.rsplit_once('/').map_or("", |p| p.0);
-        self.way(dir);
+        let here = self.here().and_then(|h| h.open_file(path, false)).transpose()?;
+        if here.is_none() {
+            self.way(path.rsplit_once('/').map_or("", |p| p.0));
+        }
         Ok(Handle {
             spot: self.spot(path),
             state: Mutex::new(HandleState { attr, next: 0, window: 1, away: None }),
             who: None,
+            here,
         })
     }
 
@@ -661,6 +749,9 @@ impl Vfs {
     }
 
     pub fn read(&self, h: &Handle, offset: u64, len: u32) -> Result<Vec<u8>, Fault> {
+        if let Some(f) = &h.here {
+            return crate::here::read(f, offset, len);
+        }
         for n in 0..8 {
             let path = h.spot.lock().unwrap().clone();
             if let Some(e) = self.edit_at(&path)

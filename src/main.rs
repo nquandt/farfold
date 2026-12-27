@@ -23,6 +23,11 @@ mod mount_cloud;
 mod mount_windows;
 mod guard;
 mod guide;
+#[allow(dead_code)]
+mod here;
+mod stay;
+#[allow(dead_code)]
+mod ignore;
 mod inodes;
 mod names;
 #[cfg(any(target_os = "macos", test))]
@@ -60,6 +65,9 @@ use std::time::{Duration, Instant};
 use transport::{Address, Connect};
 
 /// The keys of the computers that are connected.
+/// The list of the server for what stays on the computers.
+#[cfg(target_os = "linux")]
+const IGNORE: &str = "ignore.txt";
 const SERVER_STATUS: &str = "server-status.json";
 
 /// A folder of one computer, as a drive on another.
@@ -181,6 +189,19 @@ enum Command {
         what: Vec<PathBuf>,
         /// A folder, or a new name
         to: PathBuf,
+    },
+    /// Keep a folder only on this computer. It goes from the server to its trash, and the other computers do not have it any more
+    Local { path: PathBuf },
+    /// The way back: put a folder that is only on this computer on the server, also if the list of `ignore` names it
+    Shared { path: PathBuf },
+    /// Show what stays on this computer. On the computer that shares: change the list for all drives
+    Ignore {
+        /// Open the list in an editor (`EDITOR`)
+        #[arg(long)]
+        edit: bool,
+        /// Git projects: `on` keeps them on the computer where they are, `off` puts new ones on the server
+        #[arg(long, value_name = "on|off")]
+        git: Option<String>,
     },
     /// Open a drive that has a password
     Unlock { drive: String },
@@ -349,7 +370,117 @@ fn move_all(dir: &Dir, what: &[PathBuf], to: &Path, also: bool) -> Result<()> {
     Ok(())
 }
 
+/// A file only for this user, for the editor.
+#[cfg(target_os = "linux")]
+fn tempfile_for(text: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let p = std::env::temp_dir().join(format!("farfold-ignore-{:016x}.txt", u64::from_le_bytes(crate::lock::random::<8>())));
+    std::io::Write::write_all(&mut std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p)?, text.as_bytes())?;
+    Ok(p)
+}
+
+fn stay_or_go(dir: &Dir, path: &Path, back: bool) -> Result<()> {
+    std::fs::symlink_metadata(path).with_context(|| format!("cannot find {}", path.display()))?;
+    let (drive, p) = in_drive(&dir.client()?, path)?;
+    if p.is_empty() {
+        bail!("select a file or a folder, not a drive");
+    }
+    let q = serde_json::json!({ "drive": drive, "path": p, "back": back });
+    control::call(dir, "stay", &q)?;
+    let mut told = Instant::now();
+    loop {
+        let s = control::call(dir, "stay-state", &q)?;
+        if let Some(e) = s["error"].as_str() {
+            bail!("{e}");
+        }
+        if let Some(n) = s["done"].as_str() {
+            println!("{} is {} now: {n}", path.display(), if back { "on the server" } else { "only on this computer" });
+            return Ok(());
+        }
+        if told.elapsed() > Duration::from_secs(5) {
+            println!("{:.0} MB", s["bytes"].as_f64().unwrap_or(0.) / 1e6);
+            told = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A git project that is only here has no other copy of what git did not push.
+fn not_pushed(p: &Path) -> &'static str {
+    let git = |a: &[&str]| std::process::Command::new("git").arg("-C").arg(p).args(a).output().ok().filter(|o| o.status.success()).map(|o| !o.stdout.is_empty());
+    match (git(&["status", "--porcelain"]), git(&["log", "--branches", "--not", "--remotes", "-1", "--oneline"])) {
+        (Some(false), Some(false)) => "",
+        (_, Some(true)) => "   ! NOT PUSHED: git has work here that no other place has",
+        (Some(true), _) => "   ! git has changes here without a commit",
+        _ => "   ! cannot see if git pushed all of it",
+    }
+}
+
+/// The computer that shares has the list. The others only show what stays there.
+fn ignore_list(dir: &Dir, edit: bool, git: Option<String>) -> Result<()> {
+    let c = dir.client()?;
+    #[cfg(target_os = "linux")]
+    if c.shares.is_empty() || !dir.server()?.shares.is_empty() {
+        let file = dir.path(IGNORE);
+        let old = std::fs::read_to_string(&file).unwrap_or_else(|_| ignore::NORMAL.into());
+        let mut new = old.clone();
+        if let Some(g) = git {
+            new = ignore::with_git(&old, match g.as_str() { "on" => true, "off" => false, _ => bail!("--git needs on or off") });
+        }
+        if edit {
+            let part = tempfile_for(&new)?;
+            let e = std::env::var_os("EDITOR").unwrap_or_else(|| "nano".into());
+            let ok = std::process::Command::new(&e).arg(&part).status().with_context(|| format!("cannot start {}", e.display()))?.success();
+            new = std::fs::read_to_string(&part)?;
+            let _ = std::fs::remove_file(&part);
+            if !ok {
+                bail!("the editor stopped with an error. Nothing changed");
+            }
+        }
+        if let [b, ..] = &ignore::Rules::new(&[&new]).1[..] {
+            bail!("{b}. Nothing changed");
+        }
+        if new != old {
+            dir.write_text(IGNORE, &new)?;
+            println!("Changed. All computers have it in about a minute. It counts for new files and folders");
+        } else {
+            print!("{new}");
+        }
+        return Ok(());
+    }
+    if edit || git.is_some() {
+        bail!("the list is on the computer that shares the folders. Do this there: sudo farfold ignore --edit. For one drive, make a file {} at its top", ignore::FILE);
+    }
+    let mut any = false;
+    for (n, at) in c.shares.keys().filter_map(|n| Some((n, c.at(n)?))) {
+        let s = control::call(dir, "stays", &serde_json::json!({ "drive": n })).unwrap_or_default();
+        for p in s["stays"].as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
+            let p = below(&at, p);
+            println!("{}{}", p.display(), if p.join(".git").exists() { not_pushed(&p) } else { "" });
+            any = true;
+        }
+    }
+    if !any {
+        println!("Nothing is only on this computer");
+    }
+    Ok(())
+}
+
 fn main() {
+    // macOS gives a program 256 open files, and Linux 1024. Programs can have more open in the drives.
+    #[cfg(unix)]
+    {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        let mut l = getrlimit(Resource::Nofile);
+        let most = l.maximum.unwrap_or(65536).min(65536);
+        // macOS does not take more than 10240, whatever it says.
+        for n in [most, most.min(10240)] {
+            l.current = Some(n);
+            if setrlimit(Resource::Nofile, l).is_ok() {
+                break;
+            }
+        }
+    }
     // `farfold status | head`: the reader is gone, and that is no error.
     let other = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
@@ -443,6 +574,9 @@ fn run() -> Result<()> {
         }
         Command::Move { what, to } => move_all(&dir, &what, &to, false),
         Command::Also { what, to } => move_all(&dir, &what, &to, true),
+        Command::Local { path } => stay_or_go(&dir, &path, false),
+        Command::Shared { path } => stay_or_go(&dir, &path, true),
+        Command::Ignore { edit, git } => ignore_list(&dir, edit, git),
         Command::Unlock { drive } => {
             let p = secret(&format!("Password for {drive}:"))?;
             control::call(&dir, "unlock", &serde_json::json!({ "drive": drive, "password": *p }))?;
@@ -465,6 +599,7 @@ fn run() -> Result<()> {
             let stop = stop_signal()?;
             let s = net::start(&net::Net::Internet, dir.clone())?;
             log!("farfold serves its shares as {}", s.id.fmt_short());
+            let _ = ignore::LIST.set(dir.path(IGNORE));
             let _door = control::start_server(&dir, Box::new(s.own())).map_err(|e| log!("no page for the shares: {e:#}")).ok();
             let mut told = None;
             while !stop.load(Ordering::Relaxed) {

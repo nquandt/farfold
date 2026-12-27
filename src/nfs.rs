@@ -610,7 +610,7 @@ impl Drive {
     fn attr(&self, path: &str, a: &Attr, o: &mut Out) {
         let dir = a.kind == Kind::Dir;
         let write = if self.vfs.remote().can_write() { 0o200 } else { 0 };
-        o.u32(if dir { 2 } else { 1 });
+        o.u32(match a.kind { Kind::Dir => 2, Kind::File => 1, Kind::Link => 5 });
         o.u32(if dir || a.exec { 0o555 } else { 0o444 } | write);
         o.u32(1);
         o.u32(self.owner.0);
@@ -658,7 +658,14 @@ impl Drive {
                 None => c.edit.insert(self.vfs.edit(path)?).clone(),
             };
             c.last = Some(Instant::now());
-            return f(&mut c, &e);
+            let r = f(&mut c, &e);
+            if e.is_here() {
+                // It has nothing that waits. Many small files at once must not all stay open.
+                c.dirty = false;
+                self.changes.lock().unwrap().remove(&n);
+                self.close(&mut c);
+            }
+            return r;
         }
     }
 
@@ -823,7 +830,9 @@ impl Drive {
                     Some(h) => h,
                     None => Arc::new(v.open(&path)?),
                 };
-                self.reads.lock().unwrap().insert(n, (h.clone(), a, Instant::now()));
+                if !h.is_here() {
+                    self.reads.lock().unwrap().insert(n, (h.clone(), a, Instant::now()));
+                }
                 let d = v.read(&h, at, len)?;
                 o.u32(1);
                 self.attr(&path, &a, o);
@@ -898,6 +907,25 @@ impl Drive {
                 let before = self.stat(&dir).ok();
                 let a = v.make_dir(&path)?;
                 self.known.lock().unwrap().new_dir(&path);
+                self.made(&dir, before, &path, &a, o);
+            }
+            // Links are only for what stays on this computer.
+            5 => {
+                let (_, path) = self.file(q)?;
+                let to = v.read_link(&path)?;
+                self.maybe(&path, self.stat(&path), o);
+                o.bytes(to.as_os_str().as_encoded_bytes());
+            }
+            10 => {
+                let (dir, path) = self.child(q)?;
+                if v.here().is_none_or(|h| h.place(&path).is_none()) {
+                    return Err(No::Code(NOT_SUPPORTED));
+                }
+                let before = self.stat(&dir).ok();
+                // The attributes of the new link say nothing that counts here.
+                Self::wish(q)?;
+                let to = q.bytes()?.to_vec();
+                let a = v.make_link(&path, std::os::unix::ffi::OsStrExt::from_bytes(&to[..]))?;
                 self.made(&dir, before, &path, &a, o);
             }
             12 | 13 => {

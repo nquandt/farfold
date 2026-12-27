@@ -2463,3 +2463,145 @@ fn a_file_that_windows_saved_is_here_too() {
     vfs.can_change("w1", &vfs.stat("w1").unwrap()).unwrap();
     assert!(matches!(vfs.can_change("far", &far), Err(Fault::Offline(_))));
 }
+
+#[test]
+fn what_the_rules_name_stays_on_this_computer() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+    let mesh = Mesh::new();
+    let t = &mesh.t;
+    let (srv, at, own) = (t.path().join("cloud"), t.path().join("at"), t.path().join("own"));
+    fs::create_dir_all(srv.join("real/target")).unwrap();
+    fs::create_dir_all(srv.join("old/node_modules")).unwrap();
+    fs::write(srv.join(crate::ignore::FILE), "*/ with .git\n/Scratch/\n").unwrap();
+    fs::create_dir(&at).unwrap();
+    let (vfs, _) = two_drives(&mesh);
+    vfs.stay_here(&own).unwrap();
+    let m = crate::mount_linux::mount(vfs.clone(), "own", &at, true).unwrap();
+    let sh = |c: &str| {
+        let o = Command::new("sh").arg("-ec").arg(c).current_dir(&at).env("HOME", t.path()).output().unwrap();
+        assert!(o.status.success(), "{c}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    // Packages, with links as npm makes them.
+    sh("mkdir -p web/node_modules/tool web/node_modules/.bin; echo '{}' > web/package.json; echo 'echo works' > web/node_modules/tool/run; chmod +x web/node_modules/tool/run; ln -s ../tool/run web/node_modules/.bin/run");
+    assert_eq!(sh("sh web/node_modules/.bin/run; readlink web/node_modules/.bin/run; ls web"), "works\n../tool/run\nnode_modules\npackage.json\n");
+    assert!(srv.join("web/package.json").exists() && !srv.join("web/node_modules").exists());
+    // A build folder only beside its project. A real folder with the name is a normal one.
+    sh("mkdir app; echo x > app/Cargo.toml; mkdir -p app/target/debug; echo big > app/target/debug/app; echo pic > real/target/1.jpg; mkdir real/build; echo b > real/build/b");
+    assert!(srv.join("app/Cargo.toml").exists() && !srv.join("app/target").exists());
+    assert!(srv.join("real/target/1.jpg").exists() && srv.join("real/build/b").exists());
+    // As cargo does it: another name first. But a folder that is there for longer stays on the server.
+    sh("mkdir app/targetAb1; echo tag > app/targetAb1/CACHEDIR.TAG; rm -r app/target; mv app/targetAb1 app/target; mkdir app/target/debug; echo big > app/target/debug/app");
+    assert!(!srv.join("app/target").exists() && !srv.join("app/targetAb1").exists());
+    assert_eq!(sh("cat app/target/CACHEDIR.TAG; ls app"), "tag\nCargo.toml\ntarget\n");
+    sh("mkdir web/long; echo x > web/long/x; touch -d '2 days ago' web/long/x; mv web/long web/dist; test -f web/dist/x");
+    assert!(srv.join("web/dist/x").exists());
+    // What the server has already stays there, with new files.
+    sh("echo n > old/node_modules/new");
+    assert!(srv.join("old/node_modules/new").exists());
+    // Between here and the server, `mv` copies.
+    sh("mv app/target/debug/app app/result; mv app/Cargo.toml app/target/; mv app/target/Cargo.toml app/");
+    assert_eq!(fs::read(srv.join("app/result")).unwrap(), b"big\n");
+    // A folder with something that is only here does not go away, and a new name takes it along.
+    assert!(fs::remove_dir(at.join("app/target")).is_err());
+    sh("mv app app2; test -d app2/target/debug; test ! -e app");
+    assert!(srv.join("app2/Cargo.toml").exists() && !srv.join("app2/target").exists());
+    // A whole git project, with all that git does.
+    sh("mkdir code; cd code; git init -q p; cd p; git config user.email a@b; git config user.name n; echo one > f; git add .; git commit -qm 1; echo two >> f; git commit -qam 2; git gc -q; git checkout -q HEAD~1; git fsck");
+    assert_eq!(sh("cat code/p/f; ls code"), "one\np\n");
+    assert!(srv.join("code").exists() && !srv.join("code/p").exists());
+    // Another computer does not see it.
+    let other = two_drives(&mesh).0;
+    assert!(other.list("code").unwrap().is_empty());
+    // A change through two programs, a time, and a file that is deleted while it is open.
+    let mut f = fs::OpenOptions::new().read(true).write(true).open(at.join("code/p/f")).unwrap();
+    f.write_all(b"ONE more").unwrap();
+    assert_eq!(fs::read(at.join("code/p/f")).unwrap(), b"ONE more");
+    sh("touch -d @1500000000 code/p/f");
+    assert_eq!(fs::metadata(at.join("code/p/f")).unwrap().mtime(), 1_500_000_000);
+    fs::remove_file(at.join("code/p/f")).unwrap();
+    f.rewind().unwrap();
+    assert_eq!(std::io::read_to_string(&mut f).unwrap(), "ONE more");
+    drop(f);
+    // The rules of the drive change, from anywhere. It counts for new things.
+    fs::write(srv.join(crate::ignore::FILE), "!node_modules/\n*/ with .git\n").unwrap();
+    let start = std::time::Instant::now();
+    while !srv.join("web2/node_modules/x").exists() {
+        assert!(start.elapsed().as_secs() < 20, "the new rule does not count");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        sh("rm -rf web2; mkdir -p web2/node_modules; echo x > web2/node_modules/x");
+    }
+    // All is there after a restart.
+    drop(m);
+    drop(vfs);
+    let vfs = two_drives(&mesh).0;
+    vfs.stay_here(&own).unwrap();
+    let _m = crate::mount_linux::mount(vfs, "own", &at, true).unwrap();
+    sh("cd code/p; git checkout -qf master 2>/dev/null || git checkout -qf main; test \"$(cat f)\" = \"$(printf 'one\\ntwo')\"; cd ../..; rm -r web app2 code");
+    assert_eq!(fs::read_dir(&own).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir()).count(), 0);
+}
+
+#[test]
+fn a_folder_goes_off_the_server_and_back() {
+    let mesh = Mesh::new();
+    let (v, other) = (two_drives(&mesh).0, two_drives(&mesh).0);
+    let (srv, own) = (mesh.t.path().join("cloud"), mesh.t.path().join("own"));
+    v.stay_here(&own).unwrap();
+    // These files are on the server for a long time. New ones that go away in a minute are not kept.
+    fs::create_dir_all(srv.join("p/sub")).unwrap();
+    let big = bytes(9_000_000);
+    fs::write(srv.join("p/big"), &big).unwrap();
+    fs::write(srv.join("p/sub/note"), "a").unwrap();
+    v.forget_all();
+    v.make_dir("p/node_modules").unwrap();
+    write(&v, "p/node_modules/x", b"x");
+    v.set("p/big", Some(1_500_000_000_000_000_000), Some(true)).unwrap();
+    let go = |path: &str, back: bool| -> Result<String, String> {
+        crate::stay::start(v.clone(), "cloud", path, back).unwrap();
+        loop {
+            if let Some(e) = crate::stay::state("cloud", path).unwrap().end {
+                return e;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let whole = || {
+        let a = v.stat("p/big").unwrap();
+        let h = v.open("p/big").unwrap();
+        let mut d = vec![];
+        while d.len() < big.len() {
+            d.extend(v.read(&h, d.len() as u64, 1 << 20).unwrap());
+        }
+        assert!(d == big && a.exec && a.mtime == 1_500_000_000_000_000_000);
+        assert_eq!(v.stat("p/sub/note").unwrap().size, 1);
+    };
+    // Something in it is only here already: nothing changes.
+    assert!(go("p", false).unwrap_err().contains("only on this computer already"));
+    assert!(srv.join("p/big").exists());
+    // The packages go to the server, although a rule names them. All computers then know it.
+    go("p/node_modules", true).unwrap();
+    assert_eq!(fs::read(srv.join("p/node_modules/x")).unwrap(), b"x");
+    assert_eq!(fs::read_to_string(srv.join(crate::ignore::FILE)).unwrap(), "!/p/node_modules/\n");
+    // An open file: nothing changes.
+    let e = v.edit("p/big").unwrap();
+    assert!(go("p", false).unwrap_err().contains("open"));
+    v.close(&e).unwrap();
+    go("p", false).unwrap();
+    whole();
+    assert!(!srv.join("p").exists() && other.list("").unwrap().iter().all(|e| e.name != "p"));
+    // The server has it in the trash.
+    let trash: Vec<_> = v.remote().trash().unwrap().0.into_iter().map(|o| (o.path, o.size)).collect();
+    assert!(trash.contains(&("p/big".into(), 9_000_000)) && trash.contains(&("p/sub/note".into(), 1)), "{trash:?}");
+    assert!(go("p", false).is_err() && go("p/sub", true).unwrap_err().contains("part of p"));
+    // The server got something with this name in the meantime.
+    fs::create_dir(srv.join("p")).unwrap();
+    assert!(go("p", true).unwrap_err().contains("this name"));
+    whole();
+    fs::remove_dir(srv.join("p")).unwrap();
+    go("p", true).unwrap();
+    whole();
+    assert!(fs::read(srv.join("p/big")).unwrap() == big);
+    assert!(v.here().unwrap().roots().is_empty());
+    assert_eq!(fs::read_dir(&own).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir()).count(), 0);
+}

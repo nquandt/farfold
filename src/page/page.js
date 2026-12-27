@@ -288,6 +288,8 @@ function thumb(e, path) {
 }
 /// Where the bytes of a file are. A folder shows only if it always stays here.
 function here(e, short) {
+
+  if (e.only === 2) return h("span", { class: "quiet" }, "Only here");
   const always = now.above || e.kept;
   if (always) return h("span", { class: "here yes", title: "Always on this computer" }, icon("pin", "Always on this computer"), !short && "Always here");
   if (e.here == null) return e.inside && !short ? h("span", { class: "here" }, icon("pin"), "Partly kept") : null;
@@ -312,6 +314,12 @@ async function save(e, path) {
 }
 const saveAll = async (l) => { for (const e of l) { await save(e); await sleep(400); } };
 const keep = async (e, path) => { await ask(e.kept ? "unkeep" : "keep", { drive: now.drive, path }); toast(e.kept ? "farfold can now free the space of " + e.name : e.name + " will always be on this computer"); await load(); await refresh(true); };
+const stay = (e, path, back) => sure(back ? "Put " + e.name + " on the server?" : "Keep " + e.name + " only on this computer?", back ? "Then all your computers have it, and new files in it go there too." : "farfold downloads all of it, and then takes it off the server. Your other computers do not have it any more. The copy of the server stays in the trash for some weeks.", back ? "Put it there" : "Only here", async () => {
+  const q = { drive: now.drive, path, back };
+  await ask("stay", q); shutWin(); toast(e.name + ": farfold copies the files");
+  for (;;) { await sleep(500); const s = await ask("stay-state", q); if (s.error) throw new Error(s.error); if (s.done) break; }
+  toast(e.name + (back ? " is on the server" : " is only on this computer")); await refresh(true);
+});
 const rename = (e, path) => question("Rename", "New name", e.name, "Rename", async (n) => {
   noSlash(n);
   if (n !== e.name) await ask("rename", { drive: now.drive, path, to: join(up(path), n) });
@@ -332,6 +340,8 @@ async function remove(list) {
     }));
   };
   // One file is easy to bring back. For more, ask first.
+  const lost = list.filter((e) => e.only);
+  if (lost.length) return sure("Delete " + (list.length === 1 ? list[0].name : many(list.length, "item")) + " for ever?", (lost.length === 1 ? lost[0].name + (lost[0].only === 2 ? " is only on this computer" : " has files that are only on this computer") : many(lost.length, "item") + " are only on this computer") + ". They do not go to the trash.", "Delete for ever", async () => { shutWin(); await run(); }, true);
   if (list.length === 1 && !list[0].dir) return run();
   sure("Delete " + (list.length === 1 ? list[0].name : many(list.length, "item")) + "?", "This deletes them on all computers. The files stay in the trash of this drive for some weeks, and you can bring them back from there.", "Delete", async () => { shutWin(); await run(); }, true);
 }
@@ -369,7 +379,7 @@ async function moveTo(list, also) {
 }
 function acts(e, path) {
   const w = now.write;
-  return [{ text: "Open", sign: signOf(e), key: "Enter", click: () => openIt(e) }, !e.dir && { text: "Download", sign: "down", click: () => save(e, path) }, found && { text: "Show in its folder", sign: "folder", click: () => { location.hash = link(now.drive, up(path)); } }, !state.only_shares && !now.above && { text: e.kept ? "Do not keep here" : "Always keep here", sign: "pin", click: () => keep(e, path) }, !e.dir && { text: "Old versions", sign: "clock", click: () => versions(e, path) }, w && "-", w && { text: "Rename", sign: "pen", key: "F2", click: () => rename(e, path) }, w && { text: "Move to…", sign: "move", click: () => moveTo([e]) }, w && !e.dir && { text: "Also show in…", sign: "plus", click: () => moveTo([e], true) }, w && { text: "Delete", sign: "trash", key: "Del", danger: true, click: () => remove([e]) }];
+  return [{ text: "Open", sign: signOf(e), key: "Enter", click: () => openIt(e) }, !e.dir && { text: "Download", sign: "down", click: () => save(e, path) }, found && { text: "Show in its folder", sign: "folder", click: () => { location.hash = link(now.drive, up(path)); } }, e.only === 2 && !now.above && { text: "Put on the server", sign: "cloud", click: () => stay(e, path, true) }, !e.only && w && e.dir && !state.only_shares && { text: "Only on this computer", sign: "computer", click: () => stay(e, path, false) }, !e.only && !state.only_shares && !now.above && { text: e.kept ? "Do not keep here" : "Always keep here", sign: "pin", click: () => keep(e, path) }, !e.dir && !e.only && { text: "Old versions", sign: "clock", click: () => versions(e, path) }, w && "-", w && { text: "Rename", sign: "pen", key: "F2", click: () => rename(e, path) }, w && !e.only && { text: "Move to…", sign: "move", click: () => moveTo([e]) }, w && !e.dir && !e.only && { text: "Also show in…", sign: "plus", click: () => moveTo([e], true) }, w && { text: "Delete", sign: "trash", key: "Del", danger: true, click: () => remove([e]) }];
 }
 
 // ---- select ----

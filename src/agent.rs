@@ -96,13 +96,19 @@ impl Drop for Drive {
 }
 
 impl Drive {
-    fn open(&mut self, name: &str, local: impl FnOnce(&state::Remote) -> Option<Arc<Local>>) {
+    fn open(&mut self, name: &str, here: Option<&std::path::Path>, local: impl FnOnce(&state::Remote) -> Option<Arc<Local>>) {
         if self.mounted.as_ref().is_some_and(|m| m.alive()) || Instant::now() < self.next_try {
             return;
         }
         self.mounted = None;
         let at = self.want.at.as_ref().expect("only drives with a place are here");
         let vfs = Vfs::start(Remote::new(self.link.clone()), local(&self.want));
+        // Files that stay here are not encrypted. So a drive with a password has none.
+        if let Some(d) = here.filter(|_| !self.want.locked)
+            && let Err(e) = vfs.stay_here(d)
+        {
+            log!("{name}: no files that are only here: {e}");
+        }
         match mount(vfs.clone(), name, at, true) {
             Ok(m) => {
                 log!("{name} is at {}", at.display());
@@ -201,7 +207,8 @@ pub fn run(net: &Net, dir: &Dir, stop: &AtomicBool) -> Result<()> {
                     if locked {
                         keys.feed(&name, &d.link);
                     }
-                    d.open(&name, |r| local(dir, store.as_ref()?, r, &seal));
+                    let here = dir.drive_dir(&d.want).ok().map(|p| p.join("only-here"));
+                    d.open(&name, here.as_deref(), |r| local(dir, store.as_ref()?, r, &seal));
                     if let Some(v) = &d.vfs {
                         v.guard.allow(&c.allowed);
                         // A folder of Windows has its files itself.

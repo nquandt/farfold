@@ -642,6 +642,17 @@ impl Desk {
             "mkdir" => {
                 self.drive(text("drive")?)?.make_dir(path()?)?;
             }
+            "stay" => crate::stay::start(self.drive(text("drive")?)?, text("drive")?, path()?, q["back"] == true)?,
+            "stay-state" => {
+                let w = crate::stay::state(text("drive")?, path()?).context("farfold started again in the meantime. Look if the folder is complete, and try it again")?;
+                let (done, error) = match w.end { None => (None, None), Some(Ok(d)) => (Some(d), None), Some(Err(e)) => (None, Some(e)) };
+                return Ok((200, json!({ "bytes": w.bytes, "done": done, "error": error })));
+            }
+            "stays" => {
+                let v = self.drive(text("drive")?)?;
+                let l: Vec<_> = v.here().map(|h| h.roots().into_iter().map(|r| r.0).collect()).unwrap_or_default();
+                return Ok((200, json!({ "stays": l })));
+            }
             "remove" => act::remove(&*self.drive(text("drive")?)?, path()?)?,
             "rename" => {
                 let to = text("to")?;
@@ -802,7 +813,8 @@ impl Desk {
                 let at = join(path, &e.name);
                 let dir = e.attr.kind == Kind::Dir;
                 let here = (!dir && self.keys.is_some()).then(|| vfs.local().map_or(0, |l| l.shelf.how_much(e.attr.version, e.attr.size.div_ceil(BLOCK))));
-                json!({ "name": e.name, "dir": dir, "size": e.attr.size, "time": e.attr.mtime / 1_000_000, "here": here, "kept": kept.contains(&at), "inside": kept.iter().any(|k| *k != at && sync::inside(&at, k)) })
+                let only = vfs.here().map_or(0, |h| if h.place(&at).is_some() { 2 } else { h.is_in(&at) as u8 });
+                json!({ "name": e.name, "dir": dir, "size": e.attr.size, "time": e.attr.mtime / 1_000_000, "only": only, "here": here, "kept": kept.contains(&at), "inside": kept.iter().any(|k| *k != at && sync::inside(&at, k)) })
             })
             .collect();
         Ok(json!({ "entries": all, "write": vfs.remote().can_write() }))

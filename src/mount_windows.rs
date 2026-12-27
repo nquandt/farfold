@@ -28,6 +28,8 @@ const EPOCH: i64 = 116_444_736_000_000_000;
 struct Drive {
     vfs: Arc<Vfs>,
     name: String,
+    /// Who owns the files, as Windows writes it. Empty: nobody.
+    owner: Vec<u8>,
 }
 
 struct Open {
@@ -125,6 +127,15 @@ impl Drive {
         if self.vfs.is_here(a) { 0 } else { NOT_HERE }
     }
 
+    /// Writes who owns the files, if it fits. Gives the length.
+    fn security(&self, to: Option<&mut [c_void]>) -> u64 {
+        if let Some(to) = to.filter(|t| t.len() >= self.owner.len()) {
+            // SAFETY: it is a buffer of this many bytes, and nothing else uses it now.
+            unsafe { std::ptr::copy_nonoverlapping(self.owner.as_ptr(), to.as_mut_ptr().cast::<u8>(), self.owner.len()) };
+        }
+        self.owner.len() as u64
+    }
+
     /// The path for a new name. The folder must exist.
     fn new_path(&self, name: &U16CStr) -> winfsp::Result<String> {
         let name = from_windows(&name.to_string().map_err(|_| error(Fault::BadRequest))?);
@@ -179,12 +190,12 @@ impl FileSystemContext for Drive {
     fn get_security_by_name(
         &self,
         name: &U16CStr,
-        _: Option<&mut [c_void]>,
+        to: Option<&mut [c_void]>,
         _: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> winfsp::Result<FileSecurity> {
         let (_, a) = self.find(name)?;
         // The share has no Windows permissions. The server decides who can write.
-        Ok(FileSecurity { reparse: false, sz_security_descriptor: 0, attributes: attributes(&a, self.vfs.remote().can_write()) | self.not_here(&a) })
+        Ok(FileSecurity { reparse: false, sz_security_descriptor: self.security(to), attributes: attributes(&a, self.vfs.remote().can_write()) | self.not_here(&a) })
     }
 
     fn open(&self, name: &U16CStr, options: u32, access: u32, info: &mut OpenFileInfo) -> winfsp::Result<Open> {
@@ -334,8 +345,8 @@ impl FileSystemContext for Drive {
         Ok(())
     }
 
-    fn get_security(&self, _: &Open, _: Option<&mut [c_void]>) -> winfsp::Result<u64> {
-        Ok(0)
+    fn get_security(&self, _: &Open, to: Option<&mut [c_void]>) -> winfsp::Result<u64> {
+        Ok(self.security(to))
     }
 
     fn read(&self, o: &Open, buffer: &mut [u8], offset: u64) -> winfsp::Result<u32> {
@@ -472,8 +483,10 @@ pub fn mount(vfs: Arc<Vfs>, name: &str, at: &Path, _own: bool) -> Result<Mounted
         .case_preserved_names(true)
         .unicode_on_disk(true)
         .flush_and_purge_on_cleanup(true);
+    let owner = at.parent().filter(|_| !letter).and_then(|p| owner_of(p).map_err(|e| log!("{name}: git can say that the files belong to another user: {e}")).ok()).unwrap_or_default();
+    p.persistent_acls(!owner.is_empty());
     let fail = |what: &str, e: winfsp::FspError| anyhow!("{what}: {e:?}");
-    let mut host: FileSystemHost<Drive> = FileSystemHost::new(p, Drive { vfs, name: name.into() })
+    let mut host: FileSystemHost<Drive> = FileSystemHost::new(p, Drive { vfs, name: name.into(), owner })
         .map_err(|e| fail("WinFsp did not start", e.into()))?;
     if !letter {
         // The link of an older farfold, or an empty folder. This removes nothing else.
@@ -488,6 +501,31 @@ pub fn mount(vfs: Arc<Vfs>, name: &str, at: &Path, _own: bool) -> Result<Mounted
     // Some of them can wait for a long time. See `guard`.
     host.start_with_threads(40).map_err(|e| fail("the drive did not start", e.into()))?;
     Ok(Mounted(host))
+}
+
+/// The files belong to the owner of the folder that has the drive. Git and others do not work with files of
+/// somebody else. As before, all users of this computer can use them.
+fn owner_of(folder: &Path) -> windows::core::Result<Vec<u8>> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT};
+    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    use windows::core::{HSTRING, PWSTR};
+    // SAFETY: Windows makes each of these blocks, and each one is freed one time, after its last use.
+    unsafe {
+        let (mut sid, mut all) = (PSID::default(), PSECURITY_DESCRIPTOR::default());
+        GetNamedSecurityInfoW(&HSTRING::from(folder), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut sid), None, None, None, &mut all).ok()?;
+        let mut text = PWSTR::null();
+        let r = ConvertSidToStringSidW(sid, &mut text);
+        LocalFree(Some(HLOCAL(all.0)));
+        r?;
+        let sid = String::from_utf16_lossy(text.as_wide());
+        LocalFree(Some(HLOCAL(text.0.cast())));
+        let (mut made, mut len) = (PSECURITY_DESCRIPTOR::default(), 0);
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(format!("O:{sid}G:{sid}D:P(A;;FA;;;WD)")), SDDL_REVISION_1, &mut made, Some(&mut len))?;
+        let d = std::slice::from_raw_parts(made.0.cast::<u8>(), len as usize).to_vec();
+        LocalFree(Some(HLOCAL(made.0)));
+        Ok(d)
+    }
 }
 
 fn is_letter(at: &Path) -> bool {

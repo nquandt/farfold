@@ -79,6 +79,14 @@ fn time(ns: i64) -> SystemTime {
     if ns >= 0 { UNIX_EPOCH + d } else { UNIX_EPOCH - d }
 }
 
+fn file_type(k: Kind) -> FileType {
+    match k {
+        Kind::Dir => FileType::Directory,
+        Kind::File => FileType::RegularFile,
+        Kind::Link => FileType::Symlink,
+    }
+}
+
 macro_rules! ok {
     ($e:expr, $reply:expr) => {
         match $e {
@@ -116,8 +124,8 @@ impl Drive {
             mtime: time(a.mtime),
             ctime: time(a.mtime),
             crtime: time(a.mtime),
-            kind: if dir { FileType::Directory } else { FileType::RegularFile },
-            perm: match (dir || a.exec, self.vfs.remote().can_write()) {
+            kind: file_type(a.kind),
+            perm: match (dir || a.kind == Kind::Link || a.exec, self.vfs.remote().can_write()) {
                 (true, true) => 0o755,
                 (true, false) => 0o555,
                 (false, true) => 0o644,
@@ -280,6 +288,19 @@ impl Filesystem for Drive {
         reply.entry(&FRESH, &self.attr(&path, &a), Generation(0));
     }
 
+    /// Only for what stays on this computer: the server has no links.
+    fn symlink(&self, _: &Request, parent: INodeNo, name: &OsStr, target: &Path, _: Owner, _: &[SecurityContext<'_>], reply: ReplyEntry) {
+        let path = ok!(self.child(parent, name), reply);
+        let a = ok!(self.vfs.make_link(&path, target.as_os_str()), reply);
+        reply.entry(&FRESH, &self.attr(&path, &a), Generation(0));
+    }
+
+    fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
+        let path = ok!(self.path(ino), reply);
+        let to = ok!(self.vfs.read_link(&path), reply);
+        reply.data(std::os::unix::ffi::OsStrExt::as_bytes(to.as_os_str()));
+    }
+
     fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let path = ok!(self.there(parent, name), reply);
         ok!(self.vfs.remove(&path, false), reply);
@@ -325,7 +346,7 @@ impl Filesystem for Drive {
         let path = ok!(self.path(ino), reply);
         for (i, e) in l.iter().enumerate().skip(offset as usize) {
             let n = self.inodes.lock().unwrap().number(&join(&path, &e.name));
-            let kind = if e.attr.kind == Kind::Dir { FileType::Directory } else { FileType::RegularFile };
+            let kind = file_type(e.attr.kind);
             if reply.add(INodeNo(n), i as u64 + 1, kind, &e.name) {
                 break;
             }

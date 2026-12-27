@@ -26,13 +26,13 @@ Each folder here is a drive of [farfold](https://github.com/nquandt/farfold). It
 - Search names first, in the smallest folder that can have the file. Do not run `grep -r`, checksums or thumbnails over a whole drive.
 - farfold stops a program that loads very many files. Do not work around that. The user can allow it with `farfold trust`.
 
-## Not for these drives
+## Some folders stay on this computer
 
-Work on the local disk, and copy only the result here:
-
-- `node_modules`, `.venv`, `target`, build output, caches, temporary files
-- Git folders that you work in: use a git remote
-- Live databases (also SQLite) and disks of virtual machines
+- farfold keeps packages, caches and build output (`node_modules`, `.venv`, `target` beside a `Cargo.toml` and so on) only on the computer that makes them. They look normal, but the server and the other computers do not have them. If the owner wants that, whole git projects stay here too.
+- So such a folder has no other copy. `farfold ignore` lists all of them on this computer. Work in a git project is only safe after a `git push`.
+- More rules go in `.farfoldignore` at the top of a drive, with lines as in a `.gitignore`. Ask the user before you change it.
+- `farfold local <folder>` takes a folder off the server and keeps it only here. The other computers then lose it. `farfold shared <folder>` is the way back. Do this only if the user asks for it.
+- Live databases (also SQLite) and disks of virtual machines are not in the list. Work with them outside of the drives.
 
 ## Names and files for Windows, macOS and Linux
 
