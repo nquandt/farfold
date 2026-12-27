@@ -2605,3 +2605,33 @@ fn a_folder_goes_off_the_server_and_back() {
     assert!(v.here().unwrap().roots().is_empty());
     assert_eq!(fs::read_dir(&own).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir()).count(), 0);
 }
+
+/// The system tells of the last `close` late. By then the file can be deleted, and a new one has its name.
+#[test]
+fn a_new_file_with_the_name_of_one_that_just_closed() {
+    let t = Two::new();
+    let work = r#"
+import os, sys
+root = sys.argv[1]
+os.makedirs(f'{root}/q')
+for i in range(120):
+    p = f'{root}/q/{i % 3}'
+    size = [0, 100, 5000, 200000, 1500000][i % 5]
+    old = open(p, 'w+b', buffering=0); old.write(b'o' * size)
+    if i % 4 == 0: os.fsync(old.fileno())
+    old.close()
+    os.unlink(p)
+    try: new = open(p, 'w+b', buffering=0)
+    except OSError as e: sys.exit(f'round {i}, {size} bytes: {e!r}')
+    new.write(b'n' * (i + 1)); new.close()
+    got = open(p, 'rb').read()
+    if got != b'n' * (i + 1): sys.exit(f'round {i}, {size} bytes: the new file has {len(got)} bytes, {got[:5]}')
+"#;
+    let o = std::process::Command::new("python3").arg("-c").arg(work).arg(&t.a).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    std::thread::sleep(Duration::from_millis(500));
+    for i in 0..3 {
+        let last = (0..120).rev().find(|n| n % 3 == i).unwrap() + 1;
+        assert_eq!(fs::read(t.real().join(format!("q/{i}"))).unwrap(), vec![b'n'; last], "on the server");
+    }
+}

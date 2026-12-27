@@ -571,9 +571,15 @@ impl Edit {
             v.sync.news(false, &[o.clone()]);
             *self.spot.lock().unwrap() = o.as_str().into();
             v.changed(&path, None);
-        } else if !self.is_gone() {
-            v.local().inspect(|l| l.saved(&path, attr));
-            v.changed(&path, Some(attr));
+        } else {
+            // A delete or a rename can come at the same time. It waits for these two locks, and forgets the
+            // name after that. Without them, a deleted file is there again for the next program.
+            let n = self.now.lock().unwrap();
+            let path = self.spot.lock().unwrap();
+            if !n.gone {
+                v.local().inspect(|l| l.saved(&path, attr));
+                v.changed(&path, Some(attr));
+            }
         }
     }
 
