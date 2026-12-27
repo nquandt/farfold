@@ -742,6 +742,12 @@ impl Desk {
         Ok((200, json!({})))
     }
 
+    fn problems(&self, s: &agent::Status) -> Vec<String> {
+        // The page of a server shows its own.
+        let own = if self.keys.is_none() { self.dir.read::<Vec<crate::proto::Notice>>(crate::notice::FILE).unwrap_or_default() } else { vec![] };
+        s.notices.iter().chain(&own).map(|n| n.text.clone()).collect()
+    }
+
     fn status(&self, who: &str) -> Result<Value> {
         let dir = &self.dir;
         let (c, s) = (dir.client()?, dir.read::<agent::Status>(agent::STATUS)?);
@@ -755,7 +761,7 @@ impl Desk {
             .iter()
             .map(|(id, v)| json!({ "id": id.to_string(), "name": v.name, "now": v.now, "drives": v.drives.as_ref().map(|l| l.iter().map(|d| json!({ "name": d.name, "write": d.write, "locked": d.locked })).collect::<Vec<_>>()), "all": c.servers.get(id).is_some_and(|s| s.all) }))
             .collect();
-        Ok(json!({ "computer": state::computer_name(), "version": env!("CARGO_PKG_VERSION"), "parent": c.parent, "gb": c.copies_gb, "direct": c.direct_only, "allowed": c.allowed, "copies": s.copies, "tight": s.tight, "door": self.entry().lock.is_some(), "winfsp": cfg!(all(windows, feature = "winfsp")), "drives": drives, "servers": servers, "sharing": self.sharing(who).unwrap_or_else(|e| json!({ "error": format!("{e:#}") })) }))
+        Ok(json!({ "computer": state::computer_name(), "version": env!("CARGO_PKG_VERSION"), "parent": c.parent, "gb": c.copies_gb, "direct": c.direct_only, "allowed": c.allowed, "copies": s.copies, "tight": s.tight, "problems": self.problems(&s), "door": self.entry().lock.is_some(), "winfsp": cfg!(all(windows, feature = "winfsp")), "drives": drives, "servers": servers, "sharing": self.sharing(who).unwrap_or_else(|e| json!({ "error": format!("{e:#}") })) }))
     }
 
     #[cfg(not(target_os = "linux"))]

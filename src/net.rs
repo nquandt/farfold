@@ -393,6 +393,20 @@ impl Link {
         }
     }
 
+    /// The problems of the server. Again after each change.
+    pub fn notices(&self, stop: crate::transport::Stop, mut f: impl FnMut(Vec<Notice>)) -> io::Result<()> {
+        let mut s = self.open()?;
+        send(&mut s, &Request::Notices { magic: MAGIC, version: VERSION })?;
+        s.stop = Some(stop);
+        loop {
+            match receive(&mut s)? {
+                Response::Notices(l) => f(l),
+                Response::Error(e) => return Err(io::Error::other(e)),
+                _ => return Err(io::Error::other(Fault::BadVersion)),
+            }
+        }
+    }
+
     pub fn now(&self) -> Now {
         let l = self.wire.shared.line.lock().unwrap();
         match &l.conn {
@@ -606,6 +620,7 @@ mod serving {
         dir: Dir,
         now: RwLock<Server>,
         changed: watch::Sender<()>,
+        notices: watch::Sender<Vec<Notice>>,
         /// The open connections of each computer.
         here: Mutex<HashMap<EndpointId, usize>>,
         /// All computers use the same `Share`: it knows who changes what.
@@ -670,6 +685,23 @@ mod serving {
             let now = self.now.read().unwrap();
             let name = now.devices.iter().find(|d| d.key == *key).map(|d| d.name.clone());
             Caller { key: *key.as_bytes(), name: name.unwrap_or_default() }
+        }
+        /// Looks for problems, and tells all computers about a change.
+        fn look(&self, first: bool) {
+            let shares: Vec<_> = self.shares.lock().unwrap().values().cloned().collect();
+            let mut all: Vec<_> = shares.iter().flat_map(|s| s.notices()).collect();
+            all.sort_by(|a, b| a.id.cmp(&b.id));
+            all.extend(crate::notice::others(&self.dir));
+            if !first && *self.notices.borrow() == all {
+                return;
+            }
+            for n in &all {
+                log!("PROBLEM {}", n.text);
+            }
+            if let Err(e) = self.dir.write(crate::notice::FILE, &all) {
+                log!("{e:#}");
+            }
+            self.notices.send_replace(all);
         }
         /// Every 5 seconds, for each share that somebody used.
         fn tend(&self, prune: bool) {
@@ -869,7 +901,7 @@ mod serving {
         let rt = runtime()?;
         let ep = rt.block_on(bind(net, key, true))?;
         let id = ep.id();
-        let rules = Arc::new_cyclic(|me| Rules { me: me.clone(), dir, now: RwLock::new(first), changed: watch::channel(()).0, here: Default::default(), shares: Default::default(), tokens: Default::default(), guesses: Default::default(), #[cfg(test)] conns: Default::default() });
+        let rules = Arc::new_cyclic(|me| Rules { me: me.clone(), dir, now: RwLock::new(first), changed: watch::channel(()).0, notices: watch::channel(vec![]).0, here: Default::default(), shares: Default::default(), tokens: Default::default(), guesses: Default::default(), #[cfg(test)] conns: Default::default() });
         let r = rules.clone();
         let mine = rules.clone();
         rt.spawn(async move {
@@ -894,6 +926,17 @@ mod serving {
                 std::thread::sleep(Duration::from_secs(5));
                 let Some(r) = weak.upgrade() else { return };
                 r.tend(n % 720 == 12);
+            }
+        });
+        // Not in the thread above: that one waits when the storage does not answer.
+        let weak = Arc::downgrade(&rules);
+        std::thread::spawn(move || {
+            let mut first = true;
+            while let Some(r) = weak.upgrade() {
+                r.look(first);
+                first = false;
+                drop(r);
+                std::thread::sleep(Duration::from_secs(if cfg!(test) { 1 } else { 10 }));
             }
         });
         let door = ep.clone();
@@ -1016,6 +1059,29 @@ mod serving {
         }
     }
 
+    /// Tells a computer about the problems of this one, now and after each change.
+    fn problems(mut s: Blocking, key: EndpointId, rules: &Rules) -> io::Result<()> {
+        if !rules.now.read().unwrap().devices.iter().any(|d| d.key == key) {
+            return send(&mut s, &Response::Error(Fault::NoAccess));
+        }
+        let mut news = rules.notices.subscribe();
+        loop {
+            let all = news.borrow_and_update().clone();
+            send(&mut s, &Response::Notices(all))?;
+            let (rt, conn) = (s.rt.clone(), s.conn.clone());
+            let more = rt.block_on(async {
+                tokio::select! {
+                    r = news.changed() => r.is_ok(),
+                    _ = conn.closed() => false,
+                    _ = s.send.stopped() => false,
+                }
+            });
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+
     /// Tells a computer which drives it may use, now and after each change.
     fn offers(mut s: Blocking, key: EndpointId, rules: &Rules) -> io::Result<()> {
         let mut changed = rules.changed.subscribe();
@@ -1060,6 +1126,7 @@ mod serving {
                 return send(&mut s, &r);
             }
             Request::Drives { magic: MAGIC, version: VERSION } => return offers(s, key, rules),
+            Request::Notices { magic: MAGIC, version: VERSION } => return problems(s, key, rules),
             _ => return send(&mut s, &Response::Error(Fault::BadVersion)),
         };
         let folder = match rules.open(&key, &share, &token) {

@@ -6,8 +6,9 @@ use crate::mount_mac::{Mounted, forget, mount, protect};
 #[cfg(windows)]
 use crate::mount_cloud::{Mounted, forget, mount, protect};
 use crate::client::Remote;
+use std::collections::BTreeSet;
 use crate::net::{Link, Net, Node, Now};
-use crate::proto::Offer;
+use crate::proto::{Notice, Offer};
 use crate::state::{self, Client, Dir, Ticket, now};
 use crate::control;
 use crate::guide;
@@ -40,6 +41,9 @@ pub struct Status {
     /// The disk is nearly full.
     #[serde(default)]
     pub tight: bool,
+    /// Problems of the servers that a person must know about.
+    #[serde(default)]
+    pub notices: Vec<Notice>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ServerStatus {
@@ -148,6 +152,10 @@ pub fn run(net: &Net, dir: &Dir, stop: &AtomicBool) -> Result<()> {
     let mut told = Instant::now() - Duration::from_secs(60);
     // The folder that has our file for AI agents.
     let mut guided: Option<PathBuf> = None;
+    // The problems that were on the screen already.
+    let mut shown: BTreeSet<String> = BTreeSet::new();
+    // Not for a second farfold with other settings: the agents would get its folder. Not in tests.
+    let normal = !cfg!(test) && Dir::new(None).is_ok_and(|d| d.path("") == dir.path(""));
     let mut skilled: Option<(Instant, Option<PathBuf>)> = None;
     while !stop.load(Ordering::Relaxed) {
         match dir.client() {
@@ -223,7 +231,7 @@ pub fn run(net: &Net, dir: &Dir, stop: &AtomicBool) -> Result<()> {
                 }
                 // Again each minute: another agent program can come later. Tests must not touch the real home folder.
                 let parent = c.parent.clone().filter(|_| !c.no_skill);
-                if !cfg!(test) && skilled.as_ref().is_none_or(|(at, p)| *p != parent || at.elapsed() > Duration::from_secs(60)) {
+                if normal && skilled.as_ref().is_none_or(|(at, p)| *p != parent || at.elapsed() > Duration::from_secs(60)) {
                     if let Some(home) = crate::skill::home() {
                         crate::skill::set(&home, parent.as_deref());
                     }
@@ -252,7 +260,16 @@ pub fn run(net: &Net, dir: &Dir, stop: &AtomicBool) -> Result<()> {
                 })
                 .chain(std::mem::take(&mut closed))
                 .collect();
-            if let Err(e) = dir.write(STATUS, &Status { drives, servers: watchers.iter().map(|(id, w)| (*id, w.status(""))).collect(), copies: store.as_ref().map_or((0, 0), |s| (s.size(), s.limits().most)), tight: store.as_ref().is_some_and(|s| s.is_tight()) }) {
+            let notices: Vec<_> = watchers.iter().flat_map(|(id, w)| w.notices(id)).collect();
+            for n in notices.iter().filter(|n| !shown.contains(&n.id)) {
+                log!("PROBLEM {}", n.text);
+                if !cfg!(test) {
+                    let text = n.text.clone();
+                    std::thread::spawn(move || crate::notice::show(&text));
+                }
+            }
+            shown = notices.iter().map(|n| n.id.clone()).collect();
+            if let Err(e) = dir.write(STATUS, &Status { notices, drives, servers: watchers.iter().map(|(id, w)| (*id, w.status(""))).collect(), copies: store.as_ref().map_or((0, 0), |s| (s.size(), s.limits().most)), tight: store.as_ref().is_some_and(|s| s.is_tight()) }) {
                 log!("{e:#}");
             }
         }
@@ -275,12 +292,28 @@ fn local(dir: &Dir, store: &Arc<Store>, r: &state::Remote, seal: &lock::Secret) 
 struct Watcher {
     link: Arc<Link>,
     list: Arc<Mutex<Option<(String, Vec<Offer>)>>>,
+    notices: Arc<Mutex<Vec<Notice>>>,
+    /// Since when it is away.
+    away: Mutex<Option<Instant>>,
     stop: Arc<AtomicBool>,
 }
 
 impl Watcher {
     fn new(node: &Arc<Node>, server: EndpointId) -> Self {
-        let w = Watcher { link: Arc::new(server_link(node, server)), list: Default::default(), stop: Default::default() };
+        let w = Watcher { link: Arc::new(server_link(node, server)), list: Default::default(), notices: Default::default(), away: Default::default(), stop: Default::default() };
+        let (link, notices, stop) = (w.link.clone(), w.notices.clone(), w.stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let s = stop.clone();
+                let _ = link.notices(Arc::new(move || s.load(Ordering::Relaxed)), |l| *notices.lock().unwrap() = l);
+                // An older server does not know the question.
+                for _ in 0..if cfg!(test) { 1 } else { 20 } {
+                    if !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            }
+        });
         let (link, list, stop) = (w.link.clone(), w.list.clone(), w.stop.clone());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
@@ -296,6 +329,20 @@ impl Watcher {
         w
     }
 
+    /// What the server says, and if it is away for a long time.
+    fn notices(&self, id: &EndpointId) -> Vec<Notice> {
+        let name = self.list.lock().unwrap().as_ref().map_or_else(|| id.fmt_short().to_string(), |l| l.0.clone());
+        let mut away = self.away.lock().unwrap();
+        if matches!(self.link.now(), Now::Offline { .. }) {
+            if away.get_or_insert_with(Instant::now).elapsed() > AWAY {
+                return vec![Notice { id: format!("away {id}"), text: format!("{name} does not answer for more than an hour. Is it on? New changes stay on this computer until it is back") }];
+            }
+        } else {
+            *away = None;
+        }
+        self.notices.lock().unwrap().iter().map(|n| Notice { id: format!("{id} {}", n.id), text: format!("{name}: {}", n.text) }).collect()
+    }
+
     fn status(&self, name: &str) -> ServerStatus {
         let l = self.list.lock().unwrap().clone();
         let (name, drives) = l.map_or((name.to_string(), None), |(n, d)| (n, Some(d)));
@@ -308,6 +355,9 @@ impl Drop for Watcher {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
+
+/// A short restart is not a problem.
+const AWAY: Duration = Duration::from_secs(3600);
 
 fn server_link(node: &Arc<Node>, server: EndpointId) -> Link {
     Link::new(node.clone(), state::Remote::new(server, "", None))

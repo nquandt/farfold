@@ -579,6 +579,8 @@ mod tests {
         assert_eq!(there(FileVersion([3; 16]), 10), 10);
         assert!(s.size() <= 2_000_000 && there(FileVersion([4; 16]), 400) >= 20);
         // But they cannot fill all of it for ever: the oldest of them go.
+        // The list knows only seconds. In one second, it does not matter which one goes first.
+        std::thread::sleep(Duration::from_millis(1100));
         (0..60).for_each(|i| put(FileVersion([5; 16]), i));
         std::thread::sleep(Duration::from_millis(3100));
         (0..60).for_each(|i| drop(shelf.get(FileVersion([5; 16]), i)));

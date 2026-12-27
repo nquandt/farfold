@@ -161,7 +161,7 @@ impl Held {
 }
 
 fn sender(weak: &Weak<Vfs>, l: &Local) {
-    let mut told = None;
+    let mut told: Option<String> = None;
     let mut held = Held::default();
     loop {
         if l.pending() == 0 {
@@ -203,14 +203,18 @@ fn sender(weak: &Weak<Vfs>, l: &Local) {
             held.since.get_or_insert_with(Instant::now);
         }
         let Some((e, path)) = bad.into_inner().unwrap() else {
-            told = None;
+            if let Some(t) = told.take() {
+                v.not_any_more(&t);
+            }
             continue;
         };
         let text = format!("{path} cannot go to the server now: {e}. It stays on this computer, and farfold tries again");
         let quiet = matches!(e, Fault::Offline(_) | Fault::Lost);
         if !quiet && told.as_ref() != Some(&text) {
             v.note(text.clone());
-            told = Some(text);
+            if let Some(t) = told.replace(text) {
+                v.not_any_more(&t);
+            }
         }
         drop(v);
         std::thread::sleep(Duration::from_millis(if quiet { 500 } else { 5000 }));

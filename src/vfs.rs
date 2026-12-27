@@ -489,6 +489,11 @@ impl Vfs {
         }
     }
 
+    /// The problem of this note is over.
+    pub fn not_any_more(&self, text: &str) {
+        self.notes.lock().unwrap().retain(|n| n != text);
+    }
+
     pub fn spot(&self, path: &str) -> Arc<Spot> {
         let s = Arc::new(Mutex::new(Arc::from(path)));
         let mut all = self.spots.lock().unwrap();

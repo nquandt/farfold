@@ -47,6 +47,8 @@ pub struct Changes {
     stored: Mutex<Option<Fault>>,
     /// When `tend` did it the last time.
     tended: Mutex<Option<Instant>>,
+    /// Since when `tend` tries to store, and if the disk said no.
+    late: Mutex<Option<(Instant, bool)>>,
 }
 impl Changes {
     pub fn forget_done(&self) {
@@ -57,6 +59,8 @@ impl Changes {
 /// How often the changes go to the disk, if nobody asks for it. On cloud storage, each time is an
 /// upload. `tend` comes every 5 seconds, so it can be a little later.
 const STORE: Duration = Duration::from_secs(14);
+
+const STUCK: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 120 });
 
 /// The last save of a path.
 pub struct Last {
@@ -291,12 +295,23 @@ impl Share {
         if c.stores.load(Ordering::SeqCst) == before {
             c.stores.fetch_add(1, Ordering::SeqCst);
             self.refresh();
+            // As ZeroFS, when the cloud says no.
+            #[cfg(test)]
+            while self.root().meta("hold-the-store").is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             *last = self.folder("").and_then(|f| {
                 // ZeroFS says these for a file that went away before its times were on the disk. All
                 // others are on their way.
                 f.sync_all().or_else(|e| if matches!(e, Fault::NotFound | Fault::AccessDenied) { Ok(()) } else { Err(e) })?;
-                // ZeroFS stores only for `fsync`, and then everything.
-                f.sync()
+                // ZeroFS stores for `fsync`: then everything, but only if this one file is new. And Linux locks
+                // a folder until its `fsync` ends, so that nobody can look into it. So: a file of our own.
+                let mark = self.root().private(OWN).and_then(|o| o.file("stored", How::Private)).and_then(|m| m.write_all(&now().to_le_bytes(), 0).map(|_| m));
+                match mark {
+                    Ok(m) => m.sync(),
+                    // A folder that we cannot change, or a full disk.
+                    Err(_) => f.sync(),
+                }
             }).err();
         }
         if let Some(e) = &*last {
@@ -923,6 +938,16 @@ impl Share {
         Ok(Response::Done)
     }
 
+    /// For how long the changes are not on the disk, and if it said no.
+    pub fn late(&self) -> Option<(Duration, bool)> {
+        self.changes.late.lock().unwrap().map(|(t, failed)| (t.elapsed(), failed))
+    }
+
+    /// The disk takes nothing for a long time. An upload of a few GB is shorter: ZeroFS has no memory for more.
+    pub fn stuck(&self) -> bool {
+        self.late().is_some_and(|(t, _)| t > STUCK)
+    }
+
     /// Call it about every 5 seconds. It returns the time that the disk needed.
     pub fn tend(&self) {
         self.refresh();
@@ -932,7 +957,12 @@ impl Share {
             && self.changes.dirty.swap(false, Ordering::Relaxed)
             && let Err(e) = {
                 *self.changes.tended.lock().unwrap() = Some(Instant::now());
-                self.store()
+                self.changes.late.lock().unwrap().get_or_insert((Instant::now(), false));
+                let r = self.store();
+                let mut late = self.changes.late.lock().unwrap();
+                *late = late.filter(|_| r.is_err()).map(|(t, _)| (t, true));
+                drop(late);
+                r
             }
         {
             log!("{}: the disk did not store everything: {e}. Trying again", self.name);

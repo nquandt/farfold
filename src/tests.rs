@@ -2635,3 +2635,72 @@ for i in range(120):
         assert_eq!(fs::read(t.real().join(format!("q/{i}"))).unwrap(), vec![b'n'; last], "on the server");
     }
 }
+
+#[test]
+fn all_computers_hear_of_a_problem_of_the_server() {
+    let t = Two::new();
+    let on = |i: usize| t.dirs[i].read::<crate::agent::Status>(crate::agent::STATUS).unwrap().notices;
+    let server = Dir::new(Some(t.m.t.path().join("state"))).unwrap();
+    for d in &t.dirs {
+        d.change_client(|c| { c.servers.insert(t.m.id, Default::default()); Ok(()) }).unwrap();
+    }
+    fs::create_dir(server.path("notices")).unwrap();
+    fs::write(server.path("notices/backup.txt"), "The backup failed").unwrap();
+    soon(|| (0..2).all(|i| on(i).len() == 1 && on(i)[0].text.ends_with(": The backup failed")));
+    fs::remove_file(server.path("notices/backup.txt")).unwrap();
+    soon(|| (0..2).all(|i| on(i).is_empty()));
+}
+
+/// The cloud behind the server says no, and ZeroFS only waits. What comes then must not be only in its memory.
+#[test]
+fn changes_stay_here_while_the_server_cannot_store() {
+    let mut t = Two::new();
+    let big = bytes(3_000_000);
+    fs::write(t.real().join("known"), "one").unwrap();
+    sh(&t.a, "cat known; echo x > first");
+    let mut long = fs::File::create(t.a.join("long")).unwrap();
+    long.write_all(&big[..1_000_000]).unwrap();
+    fs::write(t.real().join("hold-the-store"), "").unwrap();
+    // `STORE` is 14 seconds, and then it is stuck after 4.
+    let start = std::time::Instant::now();
+    let mut n = 0;
+    while !t.waits(0) {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        n += 1;
+        fs::write(t.a.join(format!("n{n}")), format!("{n}")).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    long.write_all(&big[1_000_000..]).unwrap();
+    drop(long);
+    sh(&t.a, "echo two >> known; mkdir -p d/e; echo in > d/e/f; mv d/e d/g; rm first; test \"$(cat d/g/f)\" = in; test \"$(cat known)\" = onetwo");
+    fs::write(t.a.join("big"), &big).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(t.waits(0) && !t.real().join("big").exists() && !t.real().join("d").exists() && fs::read(t.real().join("known")).unwrap() == b"one");
+    // Reading goes on, on the other computer too.
+    assert_eq!(fs::read(t.b.join("known")).unwrap(), b"one");
+    fs::remove_file(t.real().join("hold-the-store")).unwrap();
+    soon(|| !t.waits(0) && t.real().join("big").exists());
+    assert!(fs::read(t.real().join("big")).unwrap() == big && fs::read(t.real().join("long")).unwrap() == big);
+    sh(&t.real(), "test \"$(cat known)\" = onetwo; test \"$(cat d/g/f)\" = in; ! test -e first; ! test -e d/e");
+    for i in 1..=n {
+        assert_eq!(fs::read(t.real().join(format!("n{i}"))).unwrap(), i.to_string().as_bytes());
+    }
+    assert!(fs::read_dir(t.real()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("(from")), "no second files");
+    t.off();
+}
+
+/// The folder of the share comes later than the server, for example after a restart.
+#[test]
+fn the_note_about_a_change_goes_when_the_change_got_there() {
+    let mut t = Two::new();
+    let (real, away) = (t.real(), t.real().with_extension("away"));
+    let says = |t: &Two| t.dirs[0].read::<crate::agent::Status>(crate::agent::STATUS).unwrap().drives["cloud"].notes.iter().any(|n| n.contains("cannot go to the server now"));
+    sh(&t.a, "ls");
+    t.off();
+    fs::write(t.a.join("late"), "late").unwrap();
+    fs::rename(&real, &away).unwrap();
+    t.on();
+    soon(|| says(&t));
+    fs::rename(&away, &real).unwrap();
+    soon(|| real.join("late").exists() && !says(&t));
+}

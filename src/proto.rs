@@ -113,6 +113,9 @@ pub enum Request {
     Purge { ids: Vec<String>, all: bool },
     /// The list of this server for new files that must not come to it. Servers before 0.4 do not know it.
     Ignore,
+    /// Problems of the server. The first and last message of its stream, as `Drives`. Servers before
+    /// 0.5 do not know it.
+    Notices { magic: [u8; 8], version: u16 },
 }
 
 /// One line of the list of old versions.
@@ -127,6 +130,24 @@ pub struct Old {
     pub by: String,
 }
 
+impl Request {
+    /// It brings something that must go to the disk.
+    pub fn is_new(&self) -> bool {
+        match self {
+            Request::Save { id, .. } => *id != ALL,
+            Request::End { keep, .. } => *keep,
+            Request::Begin { .. } | Request::Bring { .. } | Request::Write { .. } | Request::Resize { .. } | Request::MakeDir { .. } | Request::Rename { .. } | Request::Remove { .. } | Request::Set { .. } | Request::Restore { .. } | Request::MoveTo { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+/// A problem that a person must know about. `id`: another problem, or worse than before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    pub id: String,
+    pub text: String,
+}
 /// A drive that a computer may use.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
@@ -174,6 +195,7 @@ pub enum Response {
     Stored { run: Id },
     /// The rules for what stays on the computers.
     Ignore(String),
+    Notices(Vec<Notice>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

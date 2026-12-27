@@ -23,6 +23,7 @@ mod mount_cloud;
 mod mount_windows;
 mod guard;
 mod guide;
+mod notice;
 mod skill;
 #[allow(dead_code)]
 mod here;
@@ -1090,6 +1091,9 @@ fn status(dir: &Dir) -> Result<()> {
                 println!("      ! {t}");
             }
         }
+        for n in &s.notices {
+            println!("  ! {}", n.text);
+        }
         if s.copies.1 > 0 {
             println!("Local copies: {:.2} GB of at most {:.0} GB", s.copies.0 as f64 / (1u64 << 30) as f64, s.copies.1 as f64 / (1u64 << 30) as f64);
             if s.tight {
@@ -1103,6 +1107,9 @@ fn status(dir: &Dir) -> Result<()> {
         println!("Shares{}", if runs { "" } else { "  (farfold does not run)" });
         for (n, f) in &s.shares {
             println!("  {n:<12} {}{}{}", f.folder.display(), if f.private { "  (private)" } else { "" }, if f.lock.is_some() { "  (password)" } else { "" });
+        }
+        for n in if runs { dir.read::<Vec<proto::Notice>>(notice::FILE)? } else { vec![] } {
+            println!("  ! {}", n.text);
         }
         let here: Vec<iroh::EndpointId> = if runs { dir.read(SERVER_STATUS)? } else { vec![] };
         println!("Computers");

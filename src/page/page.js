@@ -173,6 +173,7 @@ function health() {
   const names = (l) => (l.length === 1 ? l[0][0].name : many(l.length, "drive")), locked = is("off").length, no = is("no"), off = l.filter(([, w]) => w.word === "Offline"), slow = l.filter(([, w]) => w.word === "Slow");
   const saved = n ? many(n, "change") + (n === 1 ? " is" : " are") + " only on this computer until then" : "All changes up to now are saved";
   if (state.only_shares && state.sharing && state.sharing.error) return { kind: "no", sign: "warn", title: "The settings have a problem", text: state.sharing.error };
+  if ((state.problems || []).length) return { kind: "no", sign: "warn", title: "The server needs your attention", text: state.problems.join(". ") };
   if (state.only_shares && !no.length) return { kind: "ok", sign: "check", title: "Everything is fine", text: "This computer shares " + many(l.length, "folder") + (locked ? ". " + locked + (locked === 1 ? " needs its" : " need their") + " password to open here" : "") };
   if (!l.length) return { kind: "off", sign: "drive", title: "No drives yet", text: "Add a drive to see its files here" };
   if (no.length) return { kind: "no", sign: "warn", title: names(no) + (no.length === 1 ? " needs" : " need") + " your attention", text: no.length === 1 ? no[0][1].word : "See below" };

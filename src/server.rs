@@ -297,6 +297,15 @@ impl Share {
         Ok(buf)
     }
 
+    /// Problems with the disk of this share.
+    #[cfg(target_os = "linux")]
+    pub fn notices(&self) -> Vec<crate::proto::Notice> {
+        let late = self.late().and_then(|(t, failed)| crate::notice::storing(&self.name, t, failed));
+        // A disk that does not answer has no size either.
+        let full = if late.is_some() { None } else { self.folder("").and_then(|f| f.space()).ok().and_then(|(total, free)| crate::notice::space(&self.name, total, free)) };
+        late.into_iter().chain(full).collect()
+    }
+
     fn space(&self) -> Answer<Response> {
         let fd = self.folder("")?;
         let (total, free) = fd.space()?;
@@ -389,7 +398,7 @@ impl Share {
                 }),
                 Request::Ignore => Ok(Response::Ignore(crate::ignore::of_server())),
                 Request::Changes { epoch, since } => return self.tell(w, epoch, since, allowed),
-                Request::Hello { .. } | Request::Pair { .. } | Request::Drives { .. } | Request::Unlock { .. } => Err(Fault::BadRequest),
+                Request::Hello { .. } | Request::Pair { .. } | Request::Drives { .. } | Request::Notices { .. } | Request::Unlock { .. } => Err(Fault::BadRequest),
                 _ if !write => Err(Fault::ReadOnly),
                 Request::ReadOpen { id, offset, len } => match self.read_open(caller, id, offset, len) {
                     Ok(data) => {
@@ -398,13 +407,16 @@ impl Share {
                     }
                     Err(e) => Err(e),
                 },
-                Request::MoveTo { op, path, share, token, to, link } => match other(&share, &token) {
+                Request::MoveTo { op, path, share, token, to, link } if !self.stuck() => match other(&share, &token) {
                     Ok((there, Access::Write)) => self.once(caller, op, || self.move_to(caller, &path, &there, &to, link)),
                     Ok(_) => Err(Fault::ReadOnly),
                     // `Locked` alone would mean this share, and end the stream.
                     Err(Fault::Locked) => Err(Fault::Io(format!("{share} is locked"))),
                     Err(e) => Err(e),
                 },
+                // What comes now would only be in the memory of this computer, and a power cut would take
+                // it. The other computer keeps it on its disk, as without a connection.
+                change if self.stuck() && change.is_new() => Err(Fault::Offline("the storage of the server does not store now".into())),
                 // Inside one share. Older clients do not know `Apart`.
                 change => self.change(caller, change, &data).map_err(|e| if e == Fault::Apart { Fault::AccessDenied } else { e }),
             };
