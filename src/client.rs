@@ -275,6 +275,22 @@ impl Remote {
         self.call(&Request::Restore { id: id.into() }, |r, _| Ok(if let Response::Restored { path } = r { Some(path) } else { None }))
     }
 
+    /// Moves something to another drive of the same server, or shows it there too.
+    pub fn move_to(&self, path: &str, there: &Remote, to: &str, link: bool) -> Result<(), Fault> {
+        let q = Request::MoveTo { op: crate::lock::random(), path: path.into(), share: there.to.share().into(), token: there.to.token(), to: to.into(), link };
+        self.change(q).map(|_| ())
+    }
+    pub fn places(&self, path: &str) -> Result<Vec<(String, String)>, Fault> {
+        self.call(&Request::Places { path: path.into() }, |r, _| Ok(if let Response::Places(l) = r { Some(l) } else { None }))
+    }
+    /// The newest deleted files, and the number and size of all.
+    pub fn trash(&self) -> Result<(Vec<Old>, u64, u64), Fault> {
+        self.call(&Request::Trash, |r, _| Ok(if let Response::Trash { files, count, size } = r { Some((files, count, size)) } else { None }))
+    }
+    pub fn purge(&self, ids: Vec<String>, all: bool) -> Result<(), Fault> {
+        self.change(Request::Purge { ids, all }).map(|_| ())
+    }
+
     pub fn space(&self) -> Result<(u64, u64), Fault> {
         self.call(&Request::Space, |r, _| {
             Ok(if let Response::Space { total, free } = r { Some((total, free)) } else { None })

@@ -535,6 +535,9 @@ impl Desk {
         if let Some(d) = q["drive"].as_str().filter(|_| known && what != "unlock") {
             self.may(&who, d)?;
         }
+        if let Some(d) = q["to_drive"].as_str().filter(|_| known) {
+            self.may(&who, d)?;
+        }
         let path = || text("path").and_then(|p| if good_path(p) { Ok(p) } else { bail!("this is not a good path") });
         match what.as_str() {
             "enter" => {
@@ -645,7 +648,43 @@ impl Desk {
                 if !good_path(to) || to.is_empty() {
                     bail!("this is not a good name");
                 }
-                self.drive(text("drive")?)?.rename(path()?, to, false)?;
+                let (from, link) = (text("drive")?, q["also"] == true);
+                match q["to_drive"].as_str().filter(|d| *d != from || link) {
+                    Some(there) => {
+                        if self.keys.is_some() {
+                            let c = dir.client()?.shares;
+                            if c.get(from).map(|r| r.server) != c.get(there).map(|r| r.server) {
+                                bail!("{from} and {there} are on different computers. Copy it instead");
+                            }
+                        }
+                        act::move_to(&*self.drive(from)?, path()?, &*self.drive(there)?, to, link)?;
+                    }
+                    None => self.drive(from)?.rename(path()?, to, false)?,
+                }
+            }
+            // Where else a file is. The names of the drives are the ones of this computer.
+            "places" => {
+                let from = text("drive")?;
+                let l = self.drive(from)?.remote().places(path()?)?;
+                let c = if self.keys.is_some() { dir.client()?.shares } else { Default::default() };
+                let server = c.get(from).map(|r| r.server);
+                let l: Vec<_> = l
+                    .into_iter()
+                    .map(|(share, path)| {
+                        let here = if self.keys.is_some() { c.iter().find(|(_, r)| Some(r.server) == server && r.share == share).map(|(n, _)| n.clone()) } else { Some(share.clone()) };
+                        json!({ "drive": here, "share": share, "path": path })
+                    })
+                    .collect();
+                return Ok((200, json!({ "places": l })));
+            }
+            "trash" => {
+                let (files, count, size) = self.drive(text("drive")?)?.remote().trash()?;
+                return Ok((200, json!({ "files": files, "count": count, "size": size })));
+            }
+            // An empty list must not mean all.
+            "purge" => {
+                let ids: Vec<String> = if q["all"] == true { vec![] } else { serde_json::from_value(q["ids"].clone()).context("ids is missing")? };
+                self.drive(text("drive")?)?.remote().purge(ids, q["all"] == true)?;
             }
             "status" => return Ok((200, self.status(&who)?)),
             "list" => return Ok((200, self.list(text("drive")?, path()?)?)),

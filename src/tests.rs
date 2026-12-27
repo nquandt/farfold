@@ -658,6 +658,227 @@ fn a_share_that_moves_to_another_folder() {
     assert!(l.contains(&"g".into()) && l.contains(&"late".into()) && !l.contains(&"f".into()), "{l:?}");
 }
 
+/// Two drives of one server, each open as on a computer.
+fn two_drives(m: &Mesh) -> (Arc<Vfs>, Arc<Vfs>) {
+    let to = m._serving.own();
+    (Vfs::start(Remote::new(to("cloud")), None), Vfs::start(Remote::new(to("private")), None))
+}
+fn write(v: &Arc<Vfs>, path: &str, d: &[u8]) {
+    let e = if v.stat(path).is_ok() {
+        let e = v.edit(path).unwrap();
+        e.resize(v, 0).unwrap();
+        e
+    } else {
+        v.create(path, false).unwrap().0
+    };
+    e.write(v, Some(0), d).unwrap();
+    v.close(&e).unwrap();
+}
+fn ino(p: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(p).unwrap().ino()
+}
+
+#[test]
+fn a_move_to_another_drive_copies_nothing() {
+    let m = Mesh::new();
+    let (a, b) = two_drives(&m);
+    let (ra, rb) = (m.t.path().join("cloud"), m.t.path().join("private"));
+    a.make_dir("trip").unwrap();
+    a.make_dir("trip/in").unwrap();
+    write(&a, "trip/in/p.txt", b"photo");
+    let n = ino(&ra.join("trip/in/p.txt"));
+    crate::act::move_to(&a, "trip", &b, "Trip 2020", false).unwrap();
+    assert!(!ra.join("trip").exists() && a.stat("trip").is_err());
+    assert_eq!(ino(&rb.join("Trip 2020/in/p.txt")), n);
+    assert_eq!(b.stat("Trip 2020/in/p.txt").unwrap().size, 5);
+    // It never replaces, also with other letters, and it does not leave the drives.
+    let r = |p: &str, to: &str| a.remote().move_to(p, b.remote(), to, false);
+    assert_eq!(r("f", "f"), Err(Fault::Exists));
+    assert_eq!(r("f", "F"), Err(Fault::Exists));
+    assert_eq!(r("f", "../f"), Err(Fault::AccessDenied));
+    assert_eq!(r("f", ".farfold/f"), Err(Fault::NotFound));
+    assert_eq!(r(".farfold", "x"), Err(Fault::NotFound));
+    assert_eq!(r("f", "no/f"), Err(Fault::NotFound));
+    assert_eq!(r("no", "x"), Err(Fault::NotFound));
+    assert_eq!(fs::read(ra.join("f")).unwrap(), b"cloud");
+    // A file that a program changes now stays.
+    let e = a.edit("f").unwrap();
+    e.write(&a, Some(0), b"C").unwrap();
+    assert_eq!(r("f", "g"), Err(Fault::Busy));
+    a.close(&e).unwrap();
+    r("f", "g").unwrap();
+    assert_eq!(fs::read(rb.join("g")).unwrap(), b"Cloud");
+}
+
+#[test]
+fn only_a_computer_with_both_drives_can_move() {
+    let m = Mesh::new();
+    let key = iroh::SecretKey::generate();
+    let l = m.link(&key, "cloud");
+    l.pair(&m.invite("cloud", 1), "pc".into()).unwrap();
+    let a = Remote::connect(l).unwrap().0;
+    let there = Remote::new(m.link(&key, "private"));
+    let go = |link| a.move_to("f", &there, "g", link);
+    assert_eq!((go(false), go(true)), (Err(Fault::NoAccess), Err(Fault::NoAccess)));
+    let set = |f: &dyn Fn(&mut state::Server)| { m.dir().change_server(|s| { f(s); Ok(()) }).unwrap(); std::thread::sleep(Duration::from_millis(1200)); };
+    set(&|s| { s.devices[0].shares.insert("private".into(), Some(state::Access::Read)); });
+    assert_eq!((go(false), go(true)), (Err(Fault::ReadOnly), Err(Fault::ReadOnly)));
+    set(&|s| {
+        s.devices[0].shares.insert("private".into(), Some(state::Access::Write));
+        s.shares.get_mut("private").unwrap().lock = Some(crate::lock::Lock::new("correct horse", 60).unwrap());
+    });
+    assert!(matches!(go(false), Err(Fault::Io(e)) if e.contains("locked")));
+    // The first drive still works.
+    assert!(a.stat("f").is_ok());
+    set(&|s| s.shares.get_mut("private").unwrap().lock = None);
+    go(true).unwrap();
+    assert_eq!(a.places("f").unwrap(), [("private".to_string(), "g".to_string())]);
+    // Without access to a drive, not even its name shows.
+    set(&|s| { s.devices[0].shares.insert("private".into(), None); });
+    assert_eq!(a.places("f").unwrap(), []);
+    // And only one that can write moves something away.
+    set(&|s| { s.devices[0].shares.insert("private".into(), Some(state::Access::Write)); s.devices[0].shares.insert("cloud".into(), Some(state::Access::Read)); });
+    assert_eq!(a.move_to("f", &there, "h", false), Err(Fault::ReadOnly));
+    assert_eq!((a.purge(vec![], true), a.trash().unwrap().1), (Err(Fault::ReadOnly), 0));
+}
+
+#[test]
+fn a_file_in_two_drives_is_one_file() {
+    let m = Mesh::new();
+    let (a, b) = two_drives(&m);
+    let (ra, rb) = (m.t.path().join("cloud"), m.t.path().join("private"));
+    let same = |x: &str, y: &str, d: &[u8]| {
+        assert_eq!(fs::read(ra.join(x)).unwrap(), d, "{x}");
+        assert_eq!(fs::read(rb.join(y)).unwrap(), d, "{y}");
+        assert_eq!(ino(&ra.join(x)), ino(&rb.join(y)));
+    };
+    b.make_dir("d").unwrap();
+    crate::act::move_to(&a, "f", &b, "d/g", true).unwrap();
+    same("f", "d/g", b"cloud");
+    assert_eq!(a.remote().places("f").unwrap(), [("private".into(), "d/g".into())]);
+    // A change on each side.
+    write(&a, "f", b"from a");
+    same("f", "d/g", b"from a");
+    // The computers with the other drive hear of it.
+    soon(|| b.stat("d/g").unwrap().size == 6);
+    write(&b, "d/g", b"and from b");
+    same("f", "d/g", b"and from b");
+    // New names, of the file and of its folder.
+    b.rename("d", "e", false).unwrap();
+    a.rename("f", "h", false).unwrap();
+    write(&a, "h", b"after the names");
+    same("h", "e/g", b"after the names");
+    // The ways in which programs save: a new file over the old one, and with a backup that goes away.
+    write(&a, "tmp", b"saved over it");
+    a.rename("tmp", "h", true).unwrap();
+    same("h", "e/g", b"saved over it");
+    write(&b, "e/new", b"saved like Word");
+    b.rename("e/g", "e/~old", false).unwrap();
+    b.rename("e/new", "e/g", false).unwrap();
+    b.remove("e/~old", false).unwrap();
+    same("h", "e/g", b"saved like Word");
+    // A large file changes in its place.
+    let big = bytes(20 << 20);
+    write(&a, "h", &big);
+    let e = b.edit("e/g").unwrap();
+    e.write(&b, Some(5), b"middle").unwrap();
+    b.close(&e).unwrap();
+    let mut want = big.clone();
+    want[5..11].copy_from_slice(b"middle");
+    same("h", "e/g", &want);
+    // One place moves to the other drive: two names in one drive.
+    crate::act::move_to(&a, "h", &b, "i", false).unwrap();
+    write(&b, "i", b"both here");
+    assert_eq!((fs::read(rb.join("i")).unwrap(), fs::read(rb.join("e/g")).unwrap()), (b"both here".to_vec(), b"both here".to_vec()));
+    // One name over the other one: one stays.
+    b.rename("i", "e/g", true).unwrap();
+    assert!(!rb.join("i").exists());
+    assert_eq!((fs::read(rb.join("e/g")).unwrap(), b.remote().places("e/g").unwrap()), (b"both here".to_vec(), vec![]));
+    // Nothing is left over.
+    assert_eq!((fs::read_dir(ra.join(".farfold/new")).unwrap().count(), fs::read_dir(rb.join(".farfold/new")).unwrap().count()), (0, 0));
+}
+
+#[test]
+fn two_changes_of_a_file_in_two_drives_both_stay() {
+    let m = Mesh::new();
+    let (a, b) = two_drives(&m);
+    crate::act::move_to(&a, "f", &b, "g", true).unwrap();
+    let (x, y) = (a.edit("f").unwrap(), b.edit("g").unwrap());
+    // Programs that write the whole file again.
+    for (e, v, d) in [(&x, &a, b"Aloud"), (&y, &b, b"Bloud")] {
+        e.resize(v, 0).unwrap();
+        e.write(v, Some(0), d).unwrap();
+    }
+    a.close(&x).unwrap();
+    b.close(&y).unwrap();
+    let rb = m.t.path().join("private");
+    assert_eq!((fs::read(m.t.path().join("cloud/f")).unwrap(), fs::read(rb.join("g")).unwrap()), (b"Aloud".to_vec(), b"Aloud".to_vec()));
+    assert!(fs::read_dir(&rb).unwrap().any(|e| { let e = e.unwrap(); e.file_name().to_str().unwrap().starts_with("g (from ") && fs::read(e.path()).unwrap() == b"Bloud" }));
+}
+
+/// The server stops after one place has the new file, and before the other one has it.
+#[test]
+fn a_crash_between_two_places() {
+    let m = Mesh::new();
+    let (a, b) = two_drives(&m);
+    crate::act::move_to(&a, "f", &b, "g", true).unwrap();
+    drop((a, b));
+    let (ra, rb) = (m.t.path().join("cloud"), m.t.path().join("private"));
+    let s = Share::new(&ra, None).unwrap();
+    s.plan_spread(&s.group("f").unwrap(), "f", ino(&ra.join("f"))).unwrap();
+    fs::write(ra.join("n"), "new").unwrap();
+    fs::rename(ra.join("n"), ra.join("f")).unwrap();
+    assert_eq!(fs::read(rb.join("g")).unwrap(), b"cloud");
+    let dir = m.dir();
+    let Mesh { t, net, _serving, .. } = m;
+    drop(_serving);
+    let again = start(&net, dir).unwrap();
+    let r = Remote::new(again.own()("cloud"));
+    r.stat("f").unwrap();
+    soon(|| fs::read(rb.join("g")).unwrap() == b"new");
+    drop(t);
+}
+
+#[test]
+fn each_drive_has_its_trash() {
+    let m = Mesh::new();
+    let (a, b) = two_drives(&m);
+    let (ra, rb) = (m.t.path().join("cloud"), m.t.path().join("private"));
+    a.make_dir("d").unwrap();
+    a.make_dir("d/e").unwrap();
+    // Old enough that it is not only a file of a moment.
+    fs::write(ra.join("d/e/x"), "x of a").unwrap();
+    crate::act::move_to(&a, "d/e/x", &b, "x", true).unwrap();
+    crate::act::remove(&a, "d").unwrap();
+    // The other place still has it, and a change there is no change of the trash.
+    assert_eq!(fs::read(rb.join("x")).unwrap(), b"x of a");
+    let (l, n, size) = a.remote().trash().unwrap();
+    assert_eq!((l.len(), n, size, l[0].path.as_str()), (1, 1, 6, "d/e/x"));
+    assert_eq!(b.remote().trash().unwrap().1, 0);
+    // Back, with its folders, out of the trash, and still one file.
+    let id = l[0].id.clone();
+    assert_eq!(a.remote().restore(&id).unwrap(), "d/e/x");
+    assert_eq!(a.remote().trash().unwrap().1, 0);
+    assert_eq!(a.remote().restore(&id), Err(Fault::NotFound));
+    write(&b, "x", b"changed in b");
+    assert_eq!(fs::read(ra.join("d/e/x")).unwrap(), b"changed in b");
+    // Deleted in both, and gone for ever in one: the other trash has it.
+    fs::File::options().write(true).open(rb.join("x")).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+    a.remove("d/e/x", false).unwrap();
+    b.remove("x", false).unwrap();
+    a.remote().purge(vec!["other".into()], false).unwrap();
+    assert_eq!(a.remote().trash().unwrap().1, 1);
+    a.remote().purge(vec![], true).unwrap();
+    assert_eq!((a.remote().trash().unwrap().1, b.remote().trash().unwrap().1), (0, 1));
+    let id = b.remote().trash().unwrap().0[0].id.clone();
+    // The name is in use again: both stay.
+    fs::write(rb.join("x"), "another").unwrap();
+    let back = b.remote().restore(&id).unwrap();
+    assert!(back.starts_with("x (from deleted files"), "{back}");
+    assert_eq!((fs::read(rb.join("x")).unwrap(), fs::read(rb.join(back)).unwrap()), (b"another".to_vec(), b"changed in b".to_vec()));
+}
+
 /// The page of a computer that shares: who has access. It has its own door, with the same rules.
 #[test]
 fn the_page_of_the_shares() {

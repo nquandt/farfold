@@ -602,6 +602,7 @@ mod serving {
 
     /// The rules, always as new as the file. Commands in another terminal change the file.
     struct Rules {
+        me: Weak<Rules>,
         dir: Dir,
         now: RwLock<Server>,
         changed: watch::Sender<()>,
@@ -701,6 +702,12 @@ mod serving {
                 log!("{share}: {e}");
             }
             let new = Arc::new(new);
+            let me = self.me.clone();
+            new.in_pool(Box::new(move || {
+                let Some(r) = me.upgrade() else { return vec![] };
+                let all: Vec<_> = r.now.read().unwrap().shares.iter().map(|(n, f)| (n.clone(), f.folder.clone(), f.disk.clone())).collect();
+                all.into_iter().filter_map(|(n, f, d)| r.share(&n, &f, d).ok()).collect()
+            }));
             crate::feed::start(&new);
             shares.insert(share.into(), new.clone());
             Ok(new)
@@ -811,6 +818,10 @@ mod serving {
         s.answer(&mut r, &mut w, caller, &|| {
             let now = place(&*rules.upgrade().ok_or(Fault::NoAccess)?)?.0;
             (now == folder).then_some(Access::Write).ok_or(Fault::Offline(String::new()))
+        }, &|name, _| {
+            let r = rules.upgrade().ok_or(Fault::NoAccess)?;
+            let (folder, disk) = r.now.read().unwrap().shares.get(name).map(|f| (f.folder.clone(), f.disk.clone())).ok_or(Fault::NoAccess)?;
+            Ok((r.share(name, &folder, disk)?, Access::Write))
         })
     }
     /// See `Connect::connect_quiet`.
@@ -858,7 +869,7 @@ mod serving {
         let rt = runtime()?;
         let ep = rt.block_on(bind(net, key, true))?;
         let id = ep.id();
-        let rules = Arc::new(Rules { dir, now: RwLock::new(first), changed: watch::channel(()).0, here: Default::default(), shares: Default::default(), tokens: Default::default(), guesses: Default::default(), #[cfg(test)] conns: Default::default() });
+        let rules = Arc::new_cyclic(|me| Rules { me: me.clone(), dir, now: RwLock::new(first), changed: watch::channel(()).0, here: Default::default(), shares: Default::default(), tokens: Default::default(), guesses: Default::default(), #[cfg(test)] conns: Default::default() });
         let r = rules.clone();
         let mine = rules.clone();
         rt.spawn(async move {
@@ -1065,6 +1076,9 @@ mod serving {
             let a = rules.allowed(&key, &share, &token)?;
             rules.still(&share, &folder)?;
             Ok(a)
+        }, &|name, token| {
+            let a = rules.allowed(&key, name, token)?;
+            Ok((rules.open(&key, name, token)?, a))
         })
     }
 

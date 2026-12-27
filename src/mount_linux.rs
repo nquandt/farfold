@@ -56,6 +56,8 @@ fn errno(f: &Fault) -> Errno {
         Fault::IsADirectory => Errno::EISDIR,
         Fault::AccessDenied | Fault::NoAccess | Fault::BadInvite | Fault::Locked | Fault::TooMuch | Fault::WrongPassword | Fault::Wait(_) => Errno::EACCES,
         Fault::BadVersion => Errno::EPROTO,
+        Fault::Busy => Errno::EBUSY,
+        Fault::Apart => Errno::EXDEV,
         Fault::Exists => Errno::EEXIST,
         Fault::NotEmpty => Errno::ENOTEMPTY,
         Fault::ReadOnly => Errno::EROFS,

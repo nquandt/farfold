@@ -40,7 +40,7 @@ struct Now {
 }
 
 impl Feed {
-    fn push(&self, path: String) {
+    pub fn push(&self, path: String) {
         let mut n = self.now.lock().unwrap();
         // A program that writes a large file changes it very often.
         if n.told < n.next && n.log.back() == Some(&path) {

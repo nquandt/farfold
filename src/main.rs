@@ -7,6 +7,8 @@ mod service;
 mod change;
 #[cfg(target_os = "linux")]
 mod feed;
+#[cfg(target_os = "linux")]
+mod link;
 mod client;
 mod edit;
 #[cfg(target_os = "linux")]
@@ -162,6 +164,21 @@ enum Command {
         #[arg(long = "as")]
         name: Option<String>,
     },
+    /// Move files or folders to another drive of the same server, at once. The data does not move
+    Move {
+        #[arg(required = true)]
+        what: Vec<PathBuf>,
+        /// A folder, or a new name
+        to: PathBuf,
+    },
+    /// Show a file in one more place, also in another drive. It is stored one time, and a change in
+    /// one place shows in all
+    Also {
+        #[arg(required = true)]
+        what: Vec<PathBuf>,
+        /// A folder, or a new name
+        to: PathBuf,
+    },
     /// Open a drive that has a password
     Unlock { drive: String },
     /// Close it again. It also closes after some hours, when you lock the screen, and when farfold stops
@@ -309,6 +326,26 @@ fn in_drive(c: &state::Client, path: &Path) -> Result<(String, String)> {
     Ok((n, k))
 }
 
+/// `move` and `also`.
+fn move_all(dir: &Dir, what: &[PathBuf], to: &Path, also: bool) -> Result<()> {
+    let c = dir.client()?;
+    let folder = to.is_dir();
+    if what.len() > 1 && !folder {
+        bail!("{} is not a folder", to.display());
+    }
+    for w in what {
+        std::fs::symlink_metadata(w).with_context(|| format!("cannot find {}", w.display()))?;
+        let at = if folder { to.join(std::path::absolute(w)?.file_name().context("select a file or a folder, not a drive")?) } else { to.into() };
+        let ((from, a), (there, b)) = (in_drive(&c, w)?, in_drive(&c, &at)?);
+        if a.is_empty() || b.is_empty() {
+            bail!("select a file or a folder, not a drive");
+        }
+        control::call(dir, "rename", &serde_json::json!({ "drive": from, "path": a, "to_drive": there, "to": b, "also": also })).with_context(|| w.display().to_string())?;
+        println!("{} {} {}", w.display(), if also { "is also at" } else { "->" }, at.display());
+    }
+    Ok(())
+}
+
 fn main() {
     // `farfold status | head`: the reader is gone, and that is no error.
     let other = std::panic::take_hook();
@@ -401,6 +438,8 @@ fn run() -> Result<()> {
             println!("{}", if remove { "The drive has no password any more" } else { "All computers need this password now, also those that have the drive open" });
             Ok(())
         }
+        Command::Move { what, to } => move_all(&dir, &what, &to, false),
+        Command::Also { what, to } => move_all(&dir, &what, &to, true),
         Command::Unlock { drive } => {
             let p = secret(&format!("Password for {drive}:"))?;
             control::call(&dir, "unlock", &serde_json::json!({ "drive": drive, "password": *p }))?;

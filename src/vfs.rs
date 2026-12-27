@@ -270,7 +270,7 @@ impl Vfs {
     }
 
     /// Changes from other computers and programs, and also our own.
-    fn news(&self, all: bool, paths: &[String]) {
+    pub fn news(&self, all: bool, paths: &[String]) {
         if all {
             return self.forget_all();
         }

@@ -58,7 +58,9 @@ impl From<Fault> for No {
         No::Code(match f {
             Fault::NotFound => 2,
             Fault::AccessDenied | Fault::NoAccess | Fault::BadInvite | Fault::Locked | Fault::TooMuch | Fault::WrongPassword | Fault::Wait(_) => 13,
+            Fault::Busy => 16,
             Fault::Exists => 17,
+            Fault::Apart => 18,
             Fault::NotADirectory => 20,
             Fault::IsADirectory => 21,
             Fault::BadRequest => 22,

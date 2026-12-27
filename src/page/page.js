@@ -199,11 +199,11 @@ function side() {
     state.drives.map((d) => a(link(d.name, ""), at.drive === d.name && at.view === "files", icon(only ? "folder" : "drive"), t(d.name), mark(how(d), true))),
     h("div", { class: "label" }, "More"),
     s && a("#/sharing", at.view === "sharing", icon("people"), t(only ? "Sharing" : "Shared folders"), !s.other && mark(sharingHow(), true)),
-    state.drives.length > 0 && a("#/deleted/" + encodeURIComponent(at.drive || (state.drives[0] || {}).name || ""), at.view === "deleted", icon("trash"), t("Deleted files")),
+    state.drives.length > 0 && a("#/deleted/" + encodeURIComponent(at.drive || (state.drives[0] || {}).name || ""), at.view === "deleted", icon("trash"), t("Trash")),
     a("#/settings", at.view === "settings", icon("gear"), t("Settings")),
     localStorage.getItem("stay") && h("button", { type: "button", class: "out", onclick: async () => { await ask("signout").catch(() => {}); leave(); location.reload(); } }, icon("lock"), t("Sign out")),
     h("div", { class: "end" }, h("div", { class: "sum " + w.kind }, icon(w.sign), h("span", {}, w.title)), !only && h("div", { class: "quiet" }, size(state.copies[0]) + " of " + size(state.copies[1]) + " used here"), !only && h("progress", { max: state.copies[1] || 1, value: state.copies[0], "aria-label": "Space for local copies" })));
-  swap($("top"), h("button", { type: "button", class: "icon", "aria-label": "Menu", "aria-controls": "side", onclick: () => drawer(true) }, icon("menu")), h("b", {}, { home: "Overview", settings: "Settings", deleted: "Deleted files", sharing: "Shared folders" }[at.view] || "farfold"), h("a", { href: "#/", class: "sum " + w.kind, "aria-label": w.title }, icon(w.sign)));
+  swap($("top"), h("button", { type: "button", class: "icon", "aria-label": "Menu", "aria-controls": "side", onclick: () => drawer(true) }, icon("menu")), h("b", {}, { home: "Overview", settings: "Settings", deleted: "Trash", sharing: "Shared folders" }[at.view] || "farfold"), h("a", { href: "#/", class: "sum " + w.kind, "aria-label": w.title }, icon(w.sign)));
 }
 /// The list at the side, on a narrow page.
 function drawer(open) {
@@ -229,7 +229,7 @@ function driveCard(d) {
     h("div", { class: "buttons" }, shut(d) ? button("Unlock", () => unlock(d), "first", "lock") : go("Open", link(d.name, "")), dots("More for " + d.name, () => [
       d.locked && !shut(d) && { text: "Lock now", sign: "lock", click: () => lockIt(d) },
       !shut(d) && (d.keep.includes("") ? { text: "Do not keep all of it here", sign: "pin", click: async () => { await ask("unkeep", { drive: d.name, path: "" }); await again(); } } : { text: "Keep all of it on this computer", sign: "pin", click: () => sure("Keep all of " + d.name + " here?", "farfold then downloads all files of this drive, now and later. They open also without a connection.", "Keep it here", async () => { await ask("keep", { drive: d.name, path: "" }); await again(); }) }),
-      !shut(d) && { text: "Deleted files", sign: "trash", click: () => { location.hash = "#/deleted/" + encodeURIComponent(d.name); } },
+      !shut(d) && { text: "Trash", sign: "trash", click: () => { location.hash = "#/deleted/" + encodeURIComponent(d.name); } },
       "-", { text: "Remove from this computer", sign: "close", danger: true, click: () => closeDrive(d) }])),
     k && !k.done && !k.problem && h("div", { class: "full" }, h("progress", { max: k.bytes || 1, value: k.here, "aria-label": "Copied" })),
     k && k.problem && alert("Folders that stay here: " + k.problem),
@@ -333,33 +333,43 @@ async function remove(list) {
   };
   // One file is easy to bring back. For more, ask first.
   if (list.length === 1 && !list[0].dir) return run();
-  sure("Delete " + (list.length === 1 ? list[0].name : many(list.length, "item")) + "?", "This deletes them on all computers. The files stay in Deleted files for some weeks, and you can bring them back from there.", "Delete", async () => { shutWin(); await run(); }, true);
+  sure("Delete " + (list.length === 1 ? list[0].name : many(list.length, "item")) + "?", "This deletes them on all computers. The files stay in the trash of this drive for some weeks, and you can bring them back from there.", "Delete", async () => { shutWin(); await run(); }, true);
 }
 async function versions(e, path) {
   const l = (await ask("old", { drive: now.drive, path })).old, d = now.drive;
   win("Old versions of " + e.name, l.length ? h("div", { class: "list" }, h("table", {}, l.map((o) => h("tr", {}, h("td", {}, exact(o.time * 1000), h("div", { class: "quiet" }, o.why + " by " + (o.by || "the server"))), h("td", { class: "n" }, size(o.size)), h("td", {}, button("Restore", async () => { const r = await ask("restore", { drive: d, id: o.id }); shutWin(); toast("Restored as " + base(r.path)); await refresh(true); })))))) : h("p", { class: "quiet" }, "There are no old versions of this file."),
     h("p", { class: "quiet" }, "Restore makes a copy next to the file. It does not replace the file."), rowOf(button("Close", shutWin)));
 }
-/// To another folder of the same drive.
-async function moveTo(list) {
-  const { drive } = now, paths = list.map((e) => [e, pathOf(e)]), no = new Set(paths.filter(([e]) => e.dir).map(([, p]) => p));
-  const look = async (at) => {
-    const l = (await ask("list", { drive, path: at })).entries.filter((e) => e.dir && !no.has(join(at, e.name))).sort((a, b) => names.compare(a.name, b.name));
-    const same = paths.every(([, p]) => up(p) === at), row = (text, to, sign) => h("button", { type: "button", class: "line", onclick: () => look(to).catch((x) => toast(x.message, "bad")) }, icon(sign), h("span", {}, text));
-    const ok = button("Move here", async () => {
-      let n = 0;
-      try { for (const [e, p] of paths) if (up(p) !== at) { try { await ask("rename", { drive, path: p, to: join(at, e.name) }); n++; } catch (x) { throw new Error(e.name + ": " + x.message); } } } finally { shutWin(); picked.clear(); await refresh(true); }
-      toast(many(n, "item") + " moved to " + (base(at) || drive), "", button("Show", () => { location.hash = link(drive, at); }));
-    }, "first");
-    ok.disabled = same;
-    win("Move " + (list.length === 1 ? list[0].name : many(list.length, "item")), h("p", {}, "To ", h("b", {}, [drive, ...(at ? at.split("/") : [])].join(" / "))), h("div", { class: "list" }, at && row("Back to " + (base(up(at)) || drive), up(at), "left"), l.map((e) => row(e.name, join(at, e.name), "folder")), !l.length && h("p", { class: "quiet pad" }, "No folders in here")), rowOf(button("Cancel", shutWin), ok));
+/// To another folder, also of another drive. `also`: the files stay here too.
+async function moveTo(list, also) {
+  const from = now.drive, paths = list.map((e) => [e, pathOf(e)]), no = new Set(paths.filter(([e]) => e.dir).map(([, p]) => p)), mine = drive(from);
+  const others = state.drives.filter((d) => d.server === mine.server && !shut(d));
+  const inside = also && list.length === 1 ? (await ask("places", { drive: from, path: paths[0][1] })).places : [];
+  const what = list.length === 1 ? list[0].name : many(list.length, "item");
+  const row = (text, click, sign) => h("button", { type: "button", class: "line", onclick: () => Promise.resolve(click()).catch((x) => toast(x.message, "bad")) }, icon(sign), h("span", {}, text));
+  const frame = (title, rows, empty, ok) => {
+    win((also ? "Also show " : "Move ") + what, inside.length > 0 && h("p", { class: "quiet" }, "It is also in " + inside.map((p) => (p.drive || p.share) + "/" + p.path).join(", ") + "."), h("p", {}, title), h("div", { class: "list" }, rows, empty && h("p", { class: "quiet pad" }, empty)),
+      also && h("p", { class: "quiet" }, "The file is stored once. A change in one place shows in all, and deleting it in one place leaves the others."), rowOf(button("Cancel", shutWin), ok));
     const first = $("dialog").querySelector(".line"); if (first) first.focus();
   };
-  await look(found ? "" : now.path);
+  const drives = () => frame("Select a drive", others.map((d) => row(d.name, () => look(d.name, ""), "drive")), "", null);
+  const look = async (to, at) => {
+    const r = await ask("list", { drive: to, path: at }), l = r.entries.filter((e) => e.dir && !(to === from && no.has(join(at, e.name)))).sort((a, b) => names.compare(a.name, b.name));
+    const same = ([, p]) => to === from && up(p) === at;
+    const ok = button(also ? "Show here too" : "Move here", async () => {
+      let n = 0;
+      try { for (const x of paths) if (!same(x)) { try { await ask("rename", { drive: from, path: x[1], to_drive: to, to: join(at, x[0].name), also: !!also }); n++; } catch (y) { throw new Error(x[0].name + ": " + y.message); } } } finally { shutWin(); picked.clear(); await refresh(true); }
+      toast(many(n, "item") + (also ? " also in " : " moved to ") + (base(at) || to), "", button("Show", () => { location.hash = link(to, at); }));
+    }, "first");
+    ok.disabled = paths.every(same) || !r.write;
+    frame(["To ", h("b", {}, [to, ...(at ? at.split("/") : [])].join(" / ")), !r.write && " (you can only look at this drive)"],
+      [at ? row("Back to " + (base(up(at)) || to), () => look(to, up(at)), "left") : others.length > 1 && row("Other drives", drives, "left"), l.map((e) => row(e.name, () => look(to, join(at, e.name)), "folder"))], !l.length && "No folders in here", ok);
+  };
+  await (also && others.length > 1 ? drives() : look(from, found ? "" : now.path));
 }
 function acts(e, path) {
   const w = now.write;
-  return [{ text: "Open", sign: signOf(e), key: "Enter", click: () => openIt(e) }, !e.dir && { text: "Download", sign: "down", click: () => save(e, path) }, found && { text: "Show in its folder", sign: "folder", click: () => { location.hash = link(now.drive, up(path)); } }, !state.only_shares && !now.above && { text: e.kept ? "Do not keep here" : "Always keep here", sign: "pin", click: () => keep(e, path) }, !e.dir && { text: "Old versions", sign: "clock", click: () => versions(e, path) }, w && "-", w && { text: "Rename", sign: "pen", key: "F2", click: () => rename(e, path) }, w && { text: "Move to…", sign: "move", click: () => moveTo([e]) }, w && { text: "Delete", sign: "trash", key: "Del", danger: true, click: () => remove([e]) }];
+  return [{ text: "Open", sign: signOf(e), key: "Enter", click: () => openIt(e) }, !e.dir && { text: "Download", sign: "down", click: () => save(e, path) }, found && { text: "Show in its folder", sign: "folder", click: () => { location.hash = link(now.drive, up(path)); } }, !state.only_shares && !now.above && { text: e.kept ? "Do not keep here" : "Always keep here", sign: "pin", click: () => keep(e, path) }, !e.dir && { text: "Old versions", sign: "clock", click: () => versions(e, path) }, w && "-", w && { text: "Rename", sign: "pen", key: "F2", click: () => rename(e, path) }, w && { text: "Move to…", sign: "move", click: () => moveTo([e]) }, w && !e.dir && { text: "Also show in…", sign: "plus", click: () => moveTo([e], true) }, w && { text: "Delete", sign: "trash", key: "Del", danger: true, click: () => remove([e]) }];
 }
 
 // ---- select ----
@@ -426,6 +436,7 @@ function bar() {
     l.every((e) => !e.dir) && button("Download", () => saveAll(l), "short", "down"),
     !state.only_shares && !now.above && button("Always keep here", async () => { for (const e of l) if (!e.kept) await ask("keep", { drive: now.drive, path: pathOf(e) }); toast(many(l.length, "item") + " will always be on this computer"); picked.clear(); await load(); await refresh(true); }, "short", "pin"),
     now.write && button("Move to…", () => moveTo(l), "short", "move"),
+    now.write && l.every((e) => !e.dir) && button("Also show in…", () => moveTo(l, true), "short", "plus"),
     now.write && button("Delete", () => remove(l), "short danger", "trash"));
   const parts = at.path ? at.path.split("/") : [], s = h("input", { type: "search", placeholder: "Search in " + (parts.at(-1) || at.drive), "aria-label": "Search in this folder and below", "aria-keyshortcuts": "/", value: typing != null ? $("search").value : found ? found.text : "", id: "search", disabled: !now });
   let wait;
@@ -663,22 +674,32 @@ async function view(e, calm) {
   if (my === view.n && viewing()) { body.replaceChildren(out); const t = out.querySelector && out.querySelector("pre"); if (t && (whole() || v.contains(document.activeElement))) t.focus({ preventScroll: true }); }
 }
 
-// ---- deleted files, settings ----
+// ---- trash, settings ----
 
 async function deleted(name) {
   const can = state.drives.filter((d) => !shut(d)), d = can.find((d) => d.name === name) || can[0];
-  if (!d) return blank("trash", "Deleted files", "No drive is open.");
-  const l = (await ask("old", { drive: d.name, path: "" })).old.filter((o) => o.why === "deleted").sort((a, b) => b.time - a.time);
+  if (!d) return blank("trash", "Trash", "No drive is open.");
+  const all = await ask("trash", { drive: d.name }), again = () => show();
+  let l = all.files;
   const s = h("select", { "aria-label": "Drive", onchange: (e) => { location.hash = "#/deleted/" + encodeURIComponent(e.target.value); } }, can.map((x) => h("option", { selected: x === d }, x.name)));
-  const list = h("tbody"), f = h("input", { type: "search", placeholder: "Search", "aria-label": "Search deleted files", oninput: () => fill() }), more = h("p", { class: "pad quiet" });
+  const list = h("tbody"), f = h("input", { type: "search", placeholder: "Search", "aria-label": "Search the trash", oninput: () => fill() }), more = h("p", { class: "pad quiet" }), tools = h("div", { class: "tools" });
+  const hits = () => { const t = f.value.trim().toLowerCase(); return l.filter((o) => o.path.toLowerCase().includes(t)); };
+  const back = async (some) => {
+    let n = 0, last = "";
+    try { for (const o of some) { last = (await ask("restore", { drive: d.name, id: o.id })).path; n++; } }
+    finally { if (n) toast(n === 1 ? "Back at " + last : many(n, "file") + " are back", "", button("Show", () => { location.hash = link(d.name, up(last)); })); await again(); }
+  };
+  const end = (some, every) => sure("Delete " + (every ? "everything in the trash of " + d.name : some.length === 1 ? base(some[0].path) : many(some.length, "file")) + " for ever?", "Nobody can bring " + (some.length === 1 && !every ? "it" : "them") + " back. A file that is also in another place stays there.", "Delete for ever", async () => { shutWin(); await ask("purge", every ? { drive: d.name, all: true } : { drive: d.name, ids: some.map((o) => o.id) }); await again(); }, true);
   const fill = () => {
-    const t = f.value.trim().toLowerCase(), some = l.filter((o) => o.path.toLowerCase().includes(t));
-    list.replaceChildren(...some.slice(0, 500).map((o) => { const n = base(o.path); return h("tr", {}, h("td", {}, h("div", { class: "file" }, h("span", { class: "thumb" }, icon(signOf({ name: n }))), h("span", {}, h("span", { class: "name" }, n), h("small", {}, up(o.path) || d.name), h("small", { class: "thin" }, size(o.size) + ", " + time(o.time * 1000))))), h("td", { class: "wide quiet" }, o.by || "the server"), h("td", { class: "n wide", title: exact(o.time * 1000) }, time(o.time * 1000)), h("td", { class: "n wide" }, size(o.size)), h("td", {}, button("Restore", async (b) => { const r = await ask("restore", { drive: d.name, id: o.id }); b.closest("tr").classList.add("on"); toast("Restored to " + r.path, "", button("Show", () => { location.hash = link(d.name, up(r.path)); })); }))); }));
+    const some = hits();
+    list.replaceChildren(...some.slice(0, 500).map((o) => { const n = base(o.path); return h("tr", {}, h("td", {}, h("div", { class: "file" }, h("span", { class: "thumb" }, icon(signOf({ name: n }))), h("span", {}, h("span", { class: "name" }, n), h("small", {}, up(o.path) || d.name), h("small", { class: "thin" }, size(o.size) + ", " + time(o.time * 1000))))), h("td", { class: "wide quiet" }, o.by || "the server"), h("td", { class: "n wide", title: exact(o.time * 1000) }, time(o.time * 1000)), h("td", { class: "n wide" }, size(o.size)), h("td", {}, h("div", { class: "buttons end" }, button("Put back", () => back([o])), button("Delete " + n + " for ever", () => end([o]), "icon", "trash")))); }));
     more.textContent = some.length > 500 ? "The newest 500 of " + many(some.length, "file") + ". Search to find the others." : some.length ? "" : "Nothing found.";
+    const part = f.value.trim() && some.length > 0;
+    tools.replaceChildren(h("div", { class: "search" }, icon("search"), f), s, ...(part ? [button("Put back " + many(some.length, "file"), () => back(some), "short", "clock"), button("Delete these", () => end(some), "short danger", "trash")] : l.length ? [button("Empty the trash", () => end([], true), "short danger", "trash")] : []));
   };
   fill();
-  return [h("div", { class: "bar" }, h("h1", { class: "way" }, "Deleted files"), h("div", { class: "tools" }, h("div", { class: "search" }, icon("search"), f), s)),
-    l.length ? [h("table", { class: "gone" }, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", { class: "wide" }, "Deleted by"), h("th", { class: "n wide" }, "Deleted"), h("th", { class: "n wide" }, "Size"), h("th", {}, h("span", { class: "hide" }, "Restore")))), list), more] : blank("trash", "No deleted files in " + d.name, "Files that you delete stay here for some weeks.")];
+  return [h("div", { class: "bar" }, h("h1", { class: "way" }, "Trash"), tools),
+    l.length ? [h("p", { class: "pad quiet" }, many(all.count, "file") + ", " + size(all.size) + ". They go away by themselves after some weeks."), h("table", { class: "gone" }, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", { class: "wide" }, "Deleted by"), h("th", { class: "n wide" }, "Deleted"), h("th", { class: "n wide" }, "Size"), h("th", {}, h("span", { class: "hide" }, "Put back or delete")))), list), more] : blank("trash", "The trash of " + d.name + " is empty", "Files that you delete stay here for some weeks.")];
 }
 
 /// A switch that asks farfold, and goes back if that does not work.
@@ -732,7 +753,7 @@ function folderCard(f) {
       { text: "Settings", sign: "gear", click: () => folderSettings(f) },
       { text: f.password ? "Change the password" : "Set a password", sign: "lock", click: () => folderPassword(f) },
       me && f.password && !closed && { text: "Lock now", sign: "lock", click: () => lockIt(me) },
-      me && !closed && { text: "Deleted files", sign: "trash", click: () => { location.hash = "#/deleted/" + encodeURIComponent(f.name); } },
+      me && !closed && { text: "Trash", sign: "trash", click: () => { location.hash = "#/deleted/" + encodeURIComponent(f.name); } },
       "-", { text: "Stop sharing", sign: "close", danger: true, click: () => stopSharing(f) }])));
 }
 const field = (text, input) => h("label", { class: "field" }, h("span", { class: "quiet" }, text), input);
@@ -843,7 +864,7 @@ let drawn = "", before = "";
 /// Draws the page for the address. `soft`: only if something changed.
 async function show(soft) {
   const at = where(), m = $("main");
-  document.title = ({ home: "farfold", settings: "Settings", sharing: "Shared folders", deleted: "Deleted files" }[at.view] || base(at.path) || at.drive) + (at.view === "home" ? "" : " - farfold");
+  document.title = ({ home: "farfold", settings: "Settings", sharing: "Shared folders", deleted: "Trash" }[at.view] || base(at.path) || at.drive) + (at.view === "home" ? "" : " - farfold");
   side();
   if (at.view === "files") {
     const d = drive(at.drive);

@@ -23,7 +23,7 @@ struct Job {
 }
 
 /// The same after a new name, and different after a change.
-fn key(s: &Stat) -> String {
+pub fn key(s: &Stat) -> String {
     format!("{:x}-{:x}-{:x}-{:x}", s.st_ino, s.st_size, s.st_mtime, s.st_mtime_nsec)
 }
 

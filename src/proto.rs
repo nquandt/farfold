@@ -98,6 +98,15 @@ pub enum Request {
     Changes { epoch: u64, since: u64 },
     /// The small picture that the server made of this version of a photo. No bytes: there is none.
     Small { path: String, version: FileVersion },
+    /// Moves something to another drive of the same server. `link`: it stays here too, and a change in
+    /// one place shows in both. `token` is for a drive with a lock. The new name must be free.
+    MoveTo { op: Id, path: String, share: String, token: Option<Id>, to: String, link: bool },
+    /// The drives and paths where this file is too. Only those that this computer may use.
+    Places { path: String },
+    /// The deleted files. The newest first.
+    Trash,
+    /// Deletes these deleted files for ever. `all`: all of them.
+    Purge { ids: Vec<String>, all: bool },
 }
 
 /// One line of the list of old versions.
@@ -150,6 +159,9 @@ pub enum Response {
     /// `epoch` 0: the server does not see changes. `all`: forget everything that you know.
     /// A path with `/` at the end: and everything in it.
     Changes { epoch: u64, next: u64, all: bool, paths: Vec<String> },
+    Places(Vec<(String, String)>),
+    /// The answer has only the newest files, but `count` and `size` are for all.
+    Trash { files: Vec<Old>, count: u64, size: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +197,10 @@ pub enum Fault {
     Offline(String),
     /// Only on the client: this program loaded too much. See `guard`.
     TooMuch,
+    /// A program has it open to change it.
+    Busy,
+    /// The two drives are on different disks.
+    Apart,
 }
 
 impl std::fmt::Display for Fault {
@@ -194,6 +210,8 @@ impl std::fmt::Display for Fault {
             Fault::Offline(e) => write!(f, "offline: {e}"),
             Fault::Locked => write!(f, "the drive is locked"),
             Fault::TooMuch => write!(f, "this program loads too many files"),
+            Fault::Busy => write!(f, "a program still has it open. Close it and try again"),
+            Fault::Apart => write!(f, "the two drives are on different disks. Copy it instead"),
             Fault::WrongPassword => write!(f, "the password is wrong"),
             Fault::Wait(s) => write!(f, "too many wrong passwords. Try again in {s} seconds"),
             Fault::Lost => write!(f, "the server lost the change. It started again, or this computer was away too long"),

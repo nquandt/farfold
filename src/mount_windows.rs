@@ -53,6 +53,8 @@ fn error(f: Fault) -> FspError {
         Fault::IsADirectory => 0xC00000BA,  // FILE_IS_A_DIRECTORY
         Fault::AccessDenied | Fault::NoAccess | Fault::BadInvite | Fault::Locked | Fault::TooMuch | Fault::WrongPassword | Fault::Wait(_) => 0xC0000022,
         Fault::BadVersion => 0xC0000059, // REVISION_MISMATCH
+        Fault::Busy => 0xC0000043,       // SHARING_VIOLATION
+        Fault::Apart => 0xC00000D4,      // NOT_SAME_DEVICE
         Fault::Stale => 0xC0000128, // FILE_CLOSED
         Fault::BadRequest => 0xC0000033, // OBJECT_NAME_INVALID
         Fault::Exists => 0xC0000035,     // OBJECT_NAME_COLLISION

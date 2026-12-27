@@ -6,7 +6,8 @@ Files come from the other computer when you open them, so a small disk can show 
 - Computers connect directly and encrypted, at home and away ([iroh](https://www.iroh.computer)). No account, no open ports.
 - What you used stays on your computer, up to a size that you choose. You can keep folders there always.
 - Works without a connection: changes are saved on your computer, and sent when the other one is back.
-- Old versions and deleted files can be restored.
+- Each drive has a trash, and old versions of files can be restored.
+- Files move between drives of one computer at once, and one file can show in several drives.
 - Drives can have a password.
 - A page in your browser shows files, previews and settings: `farfold ui`
 

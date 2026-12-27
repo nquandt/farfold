@@ -291,6 +291,23 @@ pub fn remove(v: &Vfs, path: &str) -> Result<(), Fault> {
     v.remove(path, dir)
 }
 
+/// Moves a file or a folder to another drive of the same server at once, or shows a file there too (`link`).
+pub fn move_to(v: &Vfs, path: &str, there: &Vfs, to: &str, link: bool) -> Result<()> {
+    // The server moves what it has. A change that is still here would come to the old place.
+    let start = Instant::now();
+    while v.waiting() > 0 && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if v.waiting() > 0 {
+        bail!("changes of this drive wait for the server, or a program has a file open. Try again when they are there");
+    }
+    v.remote().move_to(path, there.remote(), to, link)?;
+    // The server tells it too, but the next look must see it already.
+    v.news(false, &[format!("{path}/")]);
+    there.news(false, &[format!("{to}/")]);
+    Ok(())
+}
+
 /// A new file with the bytes of `from`. It gets its name at the end, so half a file never shows.
 pub fn upload(v: &Arc<Vfs>, path: &str, replace: bool, size: u64, from: &mut dyn Read) -> Result<()> {
     if !replace && v.stat(path).is_ok() {

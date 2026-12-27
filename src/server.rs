@@ -29,6 +29,7 @@ pub struct Share {
     root: RwLock<Arc<OwnedFd>>,
     pub name: String,
     pub changes: Changes,
+    pub links: crate::link::Links,
     keys: Mutex<HashMap<String, Keys>>,
     pub feed: crate::feed::Feed,
     root_age: AtomicU64,
@@ -43,6 +44,8 @@ struct Keys {
 }
 const TRUST: Duration = Duration::from_secs(5);
 
+/// Another share of this server, and what the computer may do there.
+pub type Other<'a> = dyn Fn(&str, &Option<Id>) -> Answer<(Arc<Share>, Access)> + 'a;
 pub type Answer<T> = std::result::Result<T, Fault>;
 
 pub fn fault(e: Errno) -> Fault {
@@ -131,7 +134,7 @@ impl Share {
         let name = name
             .or_else(|| dir.canonicalize().ok()?.file_name()?.to_str().map(String::from))
             .unwrap_or_else(|| "share".into());
-        Ok(Share { dir: dir.into(), disk: None, root: RwLock::new(Arc::new(root)), name, changes: Changes::default(), keys: Default::default(), feed: Default::default(), root_age: AtomicU64::new(0) })
+        Ok(Share { dir: dir.into(), disk: None, root: RwLock::new(Arc::new(root)), name, changes: Changes::default(), links: Default::default(), keys: Default::default(), feed: Default::default(), root_age: AtomicU64::new(0) })
     }
 
     pub fn place(&self) -> &Path {
@@ -178,6 +181,7 @@ impl Share {
         if rustix::fs::fstat(&new).map(id) != old {
             log!("{}: the folder is a new one", self.name);
             *self.root.write().unwrap() = Arc::new(new);
+            self.forget_links();
             self.root_age.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -372,13 +376,14 @@ impl Share {
 
     /// Answers requests until the other side closes the stream, or until `allowed` says no.
     /// `allowed` is asked before each request. With `Offline`, the stream ends without an answer, and
-    /// the other computer asks again on a new one.
+    /// the other computer asks again on a new one. `other` opens another share for the same computer.
     pub fn answer(
         &self,
         r: &mut dyn Read,
         w: &mut dyn Write,
         caller: &Caller,
         allowed: &dyn Fn() -> Result<Access, Fault>,
+        other: &Other,
     ) -> io::Result<()> {
         loop {
             let request = match receive(r) {
@@ -437,6 +442,22 @@ impl Share {
                     let inside = |p: &str| under.is_empty() || p.strip_prefix(under.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/'));
                     Response::Old(l.into_iter().rev().filter(|o| inside(&o.path)).take(2000).collect())
                 }),
+                Request::Trash => self.old().map(|l| {
+                    let l: Vec<_> = l.into_iter().rev().filter(|o| o.why == "deleted").collect();
+                    let (count, size) = (l.len() as u64, l.iter().map(|o| o.size).sum());
+                    let mut room = MAX_MESSAGE / 2;
+                    let files = l.into_iter().take_while(|o| {
+                        let n = o.path.len() + o.by.len() + 80;
+                        let fits = n <= room;
+                        room = room.saturating_sub(n);
+                        fits
+                    });
+                    Response::Trash { files: files.take(5000).collect(), count, size }
+                }),
+                Request::Places { path } => self.places(&path).map(|mut l| {
+                    l.retain(|(s, _)| *s == self.name || other(s, &None).is_ok());
+                    Response::Places(l)
+                }),
                 Request::Changes { epoch, since } => return self.tell(w, epoch, since, allowed),
                 Request::Hello { .. } | Request::Pair { .. } | Request::Drives { .. } | Request::Unlock { .. } => Err(Fault::BadRequest),
                 _ if !write => Err(Fault::ReadOnly),
@@ -445,6 +466,13 @@ impl Share {
                         send_data(w, &data)?;
                         continue;
                     }
+                    Err(e) => Err(e),
+                },
+                Request::MoveTo { op, path, share, token, to, link } => match other(&share, &token) {
+                    Ok((there, Access::Write)) => self.once(caller, op, || self.move_to(caller, &path, &there, &to, link)),
+                    Ok(_) => Err(Fault::ReadOnly),
+                    // `Locked` alone would mean this share, and end the stream.
+                    Err(Fault::Locked) => Err(Fault::Io(format!("{share} is locked"))),
                     Err(e) => Err(e),
                 },
                 change => self.change(caller, change, &data),
@@ -495,7 +523,7 @@ impl Share {
             _ => return send(&mut w, &Response::Error(Fault::BadVersion)),
         }
         w.set_read_timeout(None)?;
-        self.answer(&mut r, &mut w, &Caller::default(), &|| Ok(Access::Read))
+        self.answer(&mut r, &mut w, &Caller::default(), &|| Ok(Access::Read), &|_, _| Err(Fault::NoAccess))
     }
 }
 

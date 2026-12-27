@@ -126,3 +126,4 @@ textarea { width: 100%; resize: none; font: 13px/1.5 ui-monospace, "Cascadia Mon
 @keyframes fade { to { opacity: .45; } }
 .signin { display: grid; gap: 12px; width: min(320px, 100% - 40px); margin: 18vh auto 0; } .signin h1, .signin p { margin: 0; }
 #side .out { display: flex; align-items: center; gap: 12px; width: 100%; padding: 7px 10px; border: 0; border-radius: 8px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; } #side .out:hover { background: var(--line); }
+.gone .buttons { flex-wrap: nowrap; }

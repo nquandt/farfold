@@ -23,7 +23,7 @@ farfold drives                   # all drives that this computer can open
 farfold use music                # open one more. --at G: gives it a letter
 farfold unlock taxes             # and `lock`
 farfold keep ~/share/files/work  # always on this computer. `unkeep`, `space 100`
-farfold ui                       # the page: files, old versions, deleted files, settings
+farfold ui                       # the page: files, old versions, trash, settings
 farfold status
 ```
 
@@ -46,6 +46,9 @@ farfold status
 - A save goes to a hidden file first, and then takes the name in one step. Others see the old file or the new one, never a half. Large files (over 16 MB) that a program changes in the middle, and files that stay open after a save, change in their place.
 - When two computers change one file at the same time, both stay: `plan (from laptop, 2026-12-25 14.03).txt`. `status` tells it too.
 - Files that a program makes and deletes in one minute are not kept. Other old versions and deleted files stay 30 days in `.farfold` in the folder (`share --keep-days`). `farfold old cloud plan` shows them, and `farfold restore cloud <id>` brings one back. A program that saves often makes one old version in 10 minutes.
+- Each drive has its own trash. Put a file back on the page, and it is out of the trash again, with its folders. Or delete it there for ever.
+- `farfold move <files> <place>` and "Move to…" on the page move files and folders to another drive of the same server at once: no data moves. Both drives must be on one disk of the server. Explorer, Finder and `mv` see two disks, so they copy.
+- `farfold also <files> <place>` and "Also show in…" show a file in one more place. It is stored one time (a hard link), and a change in one place shows in all. This is for files, not for folders. To delete it in one place leaves the others: the data goes when no drive and no trash has it. A program on the server that replaces the file without farfold ends this for its place.
 - `README.md` and `readme.md` are one file, on all systems. The name keeps the letters that it got. On Linux, a rename that changes only the case needs two steps.
 - When a program gets an error in the middle of a write, for example in a long outage, its half of the file never replaces the old one.
 - On a full disk, the oldest old versions go before their 30 days.

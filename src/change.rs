@@ -6,6 +6,7 @@
 //!
 //! Two cases change a file in its place: a large file that a program changes in the middle
 //! (a copy would take too long), and a file that stays open after the program saved it.
+use crate::link::{Pool, pool};
 use crate::proto::*;
 use crate::server::{Answer, OWN, Share, attr, fault, version};
 use crate::state::now;
@@ -36,7 +37,7 @@ pub struct Caller {
     pub name: String,
 }
 
-/// The order of the locks: `Open::file`, `names`, `open`, `Open::path`. Another order can stop
+/// The order of the locks: `Open::file`, `link::pool`, `names`, `open`, `Open::path`. Another order can stop
 /// the share for ever.
 #[derive(Default)]
 pub struct Changes {
@@ -50,7 +51,7 @@ pub struct Changes {
 }
 
 /// The last save of a path.
-struct Last {
+pub struct Last {
     key: [u8; 32],
     same: Same,
     kept: u64,
@@ -116,7 +117,7 @@ fn hex(id: &Id) -> String {
     data_encoding::HEXLOWER.encode(id)
 }
 
-fn split(path: &str) -> (&str, &str) {
+pub fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
@@ -177,7 +178,7 @@ fn times(mtime: i64) -> Timestamps {
 }
 
 /// A move that never replaces. Not all disks have that, for example ZeroFS.
-fn place(from: &impl AsFd, a: &str, to: &impl AsFd, b: &str, dir: bool) -> rustix::io::Result<()> {
+pub fn place(from: &impl AsFd, a: &str, to: &impl AsFd, b: &str, dir: bool) -> rustix::io::Result<()> {
     match rustix::fs::renameat_with(from, a, to, b, RenameFlags::NOREPLACE) {
         Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
         r => return r,
@@ -198,9 +199,38 @@ fn place(from: &impl AsFd, a: &str, to: &impl AsFd, b: &str, dir: bool) -> rusti
     }
 }
 
+/// The lock of the names of a share. See the order of the locks at `Changes`.
+pub fn name_locks(s: &Share) -> Names<'_> {
+    s.changes.names.lock().unwrap()
+}
+pub type Names<'a> = std::sync::MutexGuard<'a, HashMap<String, Last>>;
+
+/// The small picture of a file goes to another share too, or moves there.
+pub fn copy_small(from: &OwnedFd, to: &OwnedFd, s: &Stat, take: bool) {
+    let k = crate::small::key(s);
+    let _ = if take { rustix::fs::renameat(from, &k, to, &k) } else { rustix::fs::linkat(from, &k, to, &k, AtFlags::empty()) };
+}
+
 impl Share {
+    /// The locks for a change of names. If one of the paths has more places, also the lock for those.
+    fn hold(&self, linked: impl Fn() -> bool) -> (Option<Pool>, Names<'_>) {
+        loop {
+            let p = linked().then(pool);
+            let names = self.changes.names.lock().unwrap();
+            // It can have got one more place just now.
+            if p.is_some() || !linked() {
+                return (p, names);
+            }
+        }
+    }
+
+    /// Somebody changes this file, or something in this folder.
+    pub fn is_open(&self, path: &str) -> bool {
+        self.changes.open.lock().unwrap().values().any(|o| !o.gone.load(Ordering::Relaxed) && moved(&o.path.lock().unwrap(), path, "").is_some())
+    }
+
     /// The folder of a path, and the last name.
-    fn parent<'a>(&self, path: &'a str) -> Answer<(OwnedFd, &'a str)> {
+    pub fn parent<'a>(&self, path: &'a str) -> Answer<(OwnedFd, &'a str)> {
         if path.is_empty() || !good_path(path) || path.split('/').next() == Some(OWN) {
             return Err(Fault::AccessDenied);
         }
@@ -236,7 +266,8 @@ impl Share {
         self.changes.dirty.store(true, Ordering::Relaxed);
         match q {
             Request::Begin { id, path, new, exec } => self.begin(who, id, path, new, exec),
-            Request::Restore { id } => self.restore(&id).map(|path| Response::Restored { path }),
+            Request::Purge { ids, all } => self.purge(&ids, all).map(|_| Response::Done),
+            Request::Restore { id } => self.put_back(&id).map(|path| Response::Restored { path }),
             Request::Bring { id, path, base, exec, mine } => self.bring(who, id, &path, base, exec, &mine),
             Request::Write { id, seq, offset, .. } => {
                 if offset.checked_add(data.len() as u64).is_none_or(|e| e > i64::MAX as u64) {
@@ -312,6 +343,9 @@ impl Share {
                 if let Some(t) = mtime {
                     rustix::fs::futimens(&fd, &times(t)).map_err(fault)?;
                 }
+                if let Some(g) = self.real(&path).ok().and_then(|p| self.group(&p)) {
+                    self.tell_places(&g);
+                }
                 Ok(Response::Changed { attr: self.stat(&path)?, was: version(&s) })
             }
             _ => Err(Fault::BadRequest),
@@ -319,7 +353,7 @@ impl Share {
     }
 
     /// Does it one time, also when the client asks again.
-    fn once(&self, who: &Caller, op: Id, f: impl FnOnce() -> Answer<Response>) -> Answer<Response> {
+    pub fn once(&self, who: &Caller, op: Id, f: impl FnOnce() -> Answer<Response>) -> Answer<Response> {
         // Not `op` alone: another computer must not get the answer.
         let mut key = blake3::Hasher::new_keyed(&who.key);
         key.update(&op);
@@ -549,6 +583,8 @@ impl Share {
                     State::Direct => {
                         other = self.check_direct(o, c, id)?;
                         self.unmark(&rustix::fs::fstat(c.fd.as_ref().unwrap()).map_err(fault)?);
+                        let g = self.group(&o.path.lock().unwrap());
+                        g.iter().for_each(|g| self.tell_places(g));
                     }
                     State::Clean => {}
                 }
@@ -578,9 +614,10 @@ impl Share {
 
     /// The hidden file takes the name of the old one.
     fn publish(&self, o: &Open, c: &mut Content, hidden: &str) -> Answer<Option<String>> {
-        let mut names = self.changes.names.lock().unwrap();
+        let (places, mut names) = self.hold(|| self.is_linked(&o.path.lock().unwrap().clone()));
         let path = o.path.lock().unwrap().clone();
         let (dir, name) = self.parent(&path)?;
+        let group = self.group(&path);
         let new = self.own("new")?;
         let current = match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(s) => Some(s),
@@ -592,6 +629,9 @@ impl Share {
             Some(s) if is_file(&s) && same(&s) == c.base => {
                 if !c.new {
                     self.keep(&mut names, &dir, &path, &s, &o.owner, "changed", false)?;
+                }
+                if let Some(g) = &group {
+                    self.plan_spread(g, &path, s.st_ino)?;
                 }
                 self.in_dir(split(&path).0, &dir, None, None, || rustix::fs::renameat(&new, hidden, &dir, name).map_err(fault))?;
                 self.unmark(&s);
@@ -620,6 +660,10 @@ impl Share {
         let now_at = other.clone().unwrap_or(path);
         let kept = names.get(&now_at).map_or(0, |l| l.kept);
         names.insert(now_at, Last { key: o.owner.key, same: same(&s), kept });
+        drop(names);
+        if let (Some(p), Some(g), None) = (&places, &group, &other) {
+            self.spread(p, g);
+        }
         Ok(other)
     }
 
@@ -676,8 +720,8 @@ impl Share {
         Err(Fault::Exists)
     }
 
-    /// Keeps the content that a change replaces. `take`: the name goes away too.
-    fn keep(&self, names: &mut HashMap<String, Last>, dir: &OwnedFd, path: &str, s: &Stat, who: &Caller, why: &str, take: bool) -> Answer<()> {
+    /// Keeps the content that a change replaces. `take`: the name goes away too. Gives the id of the old version.
+    fn keep(&self, names: &mut HashMap<String, Last>, dir: &OwnedFd, path: &str, s: &Stat, who: &Caller, why: &str, take: bool) -> Answer<Option<String>> {
         let name = split(path).1;
         // This computer wrote it a short time ago. A version from before is there already.
         let own = names.get(path).is_some_and(|l| l.key == who.key && l.same == same(s) && now().saturating_sub(l.kept) < OFTEN);
@@ -686,10 +730,9 @@ impl Share {
         if s.st_size == 0 || own || short {
             if take {
                 rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(fault)?;
-                #[cfg(target_os = "linux")]
                 self.drop_small(s);
             }
-            return Ok(());
+            return Ok(None);
         }
         let old = self.own("old")?;
         let mut r = [0; 4];
@@ -709,7 +752,7 @@ impl Share {
         }
         if noted == Err(Fault::Full) && take {
             // The person makes space on a full disk.
-            return rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(fault);
+            return rustix::fs::unlinkat(dir, name, AtFlags::empty()).map(|_| None).map_err(fault);
         }
         noted?;
         if take {
@@ -727,7 +770,7 @@ impl Share {
         } else {
             names.insert(path.into(), Last { key: who.key, same: same(s), kept: now() });
         }
-        Ok(())
+        Ok(Some(e.id))
     }
 
     fn note(&self, old: &OwnedFd, e: &Old) -> Answer<()> {
@@ -809,8 +852,8 @@ impl Share {
         c.fd = None;
     }
 
-    fn rename(&self, who: &Caller, from: &str, to: &str, replace: bool) -> Answer<Response> {
-        let mut names = self.changes.names.lock().unwrap();
+    pub fn rename(&self, who: &Caller, from: &str, to: &str, replace: bool) -> Answer<Response> {
+        let (places, mut names) = self.hold(|| self.is_linked(from) || self.is_linked(to));
         let from = &self.real(from)?;
         let have = self.real(to)?;
         // The same file: only the upper and lower case changes. The folder can have other case too.
@@ -845,11 +888,22 @@ impl Share {
                 self.in_dir(a, &fd, None, Some(fname), || self.in_dir(b, &td, Some(tname), None, go))
             }
         };
+        // The places of what moves. First all names are in the book, and the old ones go at the end.
+        let links = self.links_in(from);
+        let group = if a.kind == Kind::File && links.is_empty() { self.group(to).filter(|_| target.is_some()) } else { None };
+        self.add_links(links.iter().map(|(p, g)| (moved(p, from, to).unwrap(), g.clone())).collect())?;
         match target {
+            // Two places of one file. The system would do nothing, and both would stay.
+            Some(t) if replace && a.kind == Kind::File && t.st_ino == s.st_ino => {
+                self.in_dir(split(from).0, &fd, None, Some(fname), || rustix::fs::unlinkat(&fd, fname, AtFlags::empty()).map_err(fault))?;
+            }
             Some(t) if replace => {
                 attr(&t).ok_or(Fault::AccessDenied)?;
                 if is_file(&t) && a.kind == Kind::File && t.st_ino != s.st_ino {
                     self.keep(&mut names, &td, to, &t, who, "changed", false)?;
+                }
+                if let Some(g) = &group {
+                    self.plan_spread(g, to, t.st_ino)?;
                 }
                 move_it(false)?;
                 for o in self.changes.open.lock().unwrap().values() {
@@ -881,13 +935,23 @@ impl Share {
             let l = names.entry(to.clone()).or_insert(Last { key: who.key, same: same(&s), kept });
             l.kept = l.kept.max(kept);
         }
+        self.drop_links(&links);
+        if a.kind == Kind::File && !links.is_empty() {
+            self.renamed_link(from, to, s.st_ino);
+        }
+        drop(names);
+        if let (Some(p), Some(g)) = (&places, &group) {
+            self.spread(p, g);
+        }
         // A new name gives a file a new version.
         Ok(Response::Changed { attr: self.stat(to)?, was: a.version })
     }
 
     fn remove(&self, who: &Caller, path: &str, is_dir: bool, only: Option<FileVersion>, mine: &[(u64, i64)]) -> Answer<Response> {
-        let mut names = self.changes.names.lock().unwrap();
+        let (places, mut names) = self.hold(|| self.is_linked(path));
         let path = &self.real(path)?;
+        let group = self.group(path);
+        let mut swapped = false;
         let (dir, name) = self.parent(path)?;
         let s = rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
         if only.is_some() && !self.knows(who, &s, only, mine) {
@@ -896,8 +960,18 @@ impl Share {
         match (attr(&s).ok_or(Fault::AccessDenied)?.kind, is_dir) {
             (Kind::Dir, true) => self.in_dir(split(path).0, &dir, None, Some(name), || rustix::fs::unlinkat(&dir, name, AtFlags::REMOVEDIR).map_err(fault))?,
             (Kind::File, false) => {
-                self.in_dir(split(path).0, &dir, None, Some(name), || self.keep(&mut names, &dir, path, &s, who, "deleted", true))?;
+                let id = self.in_dir(split(path).0, &dir, None, Some(name), || self.keep(&mut names, &dir, path, &s, who, "deleted", true))?;
                 self.unmark(&s);
+                if let Some(g) = &group {
+                    self.drop_links(&[(path.clone(), g.clone())]);
+                    if let Some((at, ino)) = self.swapped(path) {
+                        self.add_links(vec![(at.clone(), g.clone())])?;
+                        self.plan_spread(g, &at, ino)?;
+                        swapped = true;
+                    } else if let Some(id) = id {
+                        self.link_gone(id, g.clone());
+                    }
+                }
                 for o in self.changes.open.lock().unwrap().values() {
                     if *o.path.lock().unwrap() == *path && o.owner.key == who.key {
                         o.gone.store(true, Ordering::Relaxed);
@@ -908,12 +982,18 @@ impl Share {
             (Kind::File, true) => return Err(Fault::NotADirectory),
         }
         names.remove(path);
+        drop(names);
+        if let (Some(p), Some(g)) = (&places, &group) {
+            // Fewer places also give the file a new version.
+            if swapped { self.spread(p, g) } else { self.tell_places(g) }
+        }
         Ok(Response::Done)
     }
 
     /// Call it about every 5 seconds. It returns the time that the disk needed.
     pub fn tend(&self) {
         self.refresh();
+        self.spread_rest();
         if self.changes.dirty.swap(false, Ordering::Relaxed)
             && let Err(e) = self.open("", OFlags::RDONLY | OFlags::DIRECTORY).and_then(|f| rustix::fs::syncfs(&f).map_err(fault))
         {
@@ -952,7 +1032,8 @@ impl Share {
                 continue;
             }
             let s = rustix::fs::statat(&new, n, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
-            if s.st_size == 0 {
+            // `link-`: one more name for a file that has its place.
+            if s.st_size == 0 || n.starts_with("link-") {
                 rustix::fs::unlinkat(&new, n, AtFlags::empty()).map_err(fault)?;
                 continue;
             }
@@ -1016,8 +1097,10 @@ impl Share {
         for o in &gone {
             // The id comes from a file. It must not be a path.
             if !o.id.contains('/') {
-                #[cfg(target_os = "linux")]
-                if let Ok(s) = rustix::fs::statat(&old, &o.id, AtFlags::SYMLINK_NOFOLLOW) {
+                if let Ok(s) = rustix::fs::statat(&old, &o.id, AtFlags::SYMLINK_NOFOLLOW)
+                    // Another place can still show it.
+                    && s.st_nlink == 1
+                {
                     self.drop_small(&s);
                 }
                 match rustix::fs::unlinkat(&old, &o.id, AtFlags::empty()) {
@@ -1036,7 +1119,63 @@ impl Share {
         write_all(&fd, &all, 0)?;
         rustix::fs::fsync(&fd).map_err(fault)?;
         rustix::fs::renameat(&old, "list.new", &old, "list").map_err(fault)?;
+        self.end_gone(&gone);
         Ok(gone.len())
+    }
+
+    /// Deletes deleted files for ever. Another place of the same file keeps it.
+    pub fn purge(&self, ids: &[String], all: bool) -> Answer<usize> {
+        let _names = self.changes.names.lock().unwrap();
+        self.drop_old(|o| o.why == "deleted" && (all || ids.contains(&o.id)))
+    }
+
+    /// A deleted file goes back to its place. It is not in the trash any more. Folders that are gone come
+    /// back too. Of an old version of a file that is there, it makes a copy.
+    pub fn put_back(&self, id: &str) -> Answer<String> {
+        let o = self.old()?.into_iter().find(|o| o.id == id && !o.id.contains('/')).ok_or(Fault::NotFound)?;
+        if o.why != "deleted" || !good_path(&o.path) {
+            return self.restore(id);
+        }
+        let _places = pool();
+        let _names = self.changes.names.lock().unwrap();
+        let old = self.own("old")?;
+        let s = rustix::fs::statat(&old, id, AtFlags::SYMLINK_NOFOLLOW).map_err(fault)?;
+        let mut path = o.path.clone();
+        if self.make_way(split(&path).0).is_err() {
+            // A file has the name of the folder now. Then it goes to the top.
+            path = split(&o.path).1.into();
+        }
+        let path = self.real(&path)?;
+        let (dir, name) = self.parent(&path)?;
+        let new = match self.in_dir(split(&path).0, &dir, Some(name), None, || place(&old, id, &dir, name, false).map_err(fault)) {
+            Ok(()) => path,
+            Err(Fault::Exists) => join(split(&path).0, &self.beside(&old, id, &dir, name, &Caller { key: [0; 32], name: "deleted files".into() })?),
+            Err(e) => return Err(e),
+        };
+        if let Some(g) = self.link_back(id) {
+            self.add_links(vec![(new.clone(), g.clone())])?;
+            self.tell_places(&g);
+        }
+        self.drop_old(|o| o.id == id)?;
+        crate::small::saved(self, &new, &s);
+        Ok(new)
+    }
+
+    /// Makes the folders of a path that are not there.
+    fn make_way(&self, dir: &str) -> Answer<()> {
+        if dir.is_empty() {
+            return Ok(());
+        }
+        match self.stat(dir) {
+            Ok(a) if a.kind == Kind::Dir => return Ok(()),
+            Ok(_) => return Err(Fault::NotADirectory),
+            Err(Fault::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        self.make_way(split(dir).0)?;
+        let real = self.real(dir)?;
+        let (fd, name) = self.parent(&real)?;
+        self.in_dir(split(&real).0, &fd, Some(name), None, || rustix::fs::mkdirat(&fd, name, DIR).map_err(fault))
     }
 
     /// Puts a copy of an old version next to the place where it was. It never replaces a file.
