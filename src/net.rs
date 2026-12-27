@@ -705,6 +705,12 @@ mod serving {
             shares.insert(share.into(), new.clone());
             Ok(new)
         }
+        /// A stream lives long. In that time, the name can get another folder. Then nothing more may go
+        /// to the old one: the stream ends, and the computer comes back on a new one.
+        fn still(&self, name: &str, share: &Share) -> Result<(), Fault> {
+            let now = self.now.read().unwrap();
+            now.shares.get(name).is_some_and(|f| share.is_at(&f.folder)).then_some(()).ok_or(Fault::Offline(String::new()))
+        }
         fn pair(&self, key: EndpointId, name: &str, secret: &[u8; 16]) -> bool {
             let r = self.dir.change_server(|s| {
                 if !s.pair(key, name, secret, now()) {
@@ -804,7 +810,7 @@ mod serving {
         send(&mut w, &s.hello(Access::Write))?;
         s.answer(&mut r, &mut w, caller, &|| {
             let now = place(&*rules.upgrade().ok_or(Fault::NoAccess)?)?.0;
-            (now == folder).then_some(Access::Write).ok_or(Fault::NoAccess)
+            (now == folder).then_some(Access::Write).ok_or(Fault::Offline(String::new()))
         })
     }
     /// See `Connect::connect_quiet`.
@@ -1055,7 +1061,11 @@ mod serving {
         // `answer` reads and writes at different times, with two halves of the stream.
         let Blocking { send: tx, recv: rx, conn, rt, .. } = s;
         let (mut r, mut w) = halves(tx, rx, conn, rt);
-        folder.answer(&mut r, &mut w, &rules.caller(&key), &|| rules.allowed(&key, &share, &token))
+        folder.answer(&mut r, &mut w, &rules.caller(&key), &|| {
+            let a = rules.allowed(&key, &share, &token)?;
+            rules.still(&share, &folder)?;
+            Ok(a)
+        })
     }
 
     struct Reader(RecvStream, Handle);

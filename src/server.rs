@@ -371,6 +371,8 @@ impl Share {
     }
 
     /// Answers requests until the other side closes the stream, or until `allowed` says no.
+    /// `allowed` is asked before each request. With `Offline`, the stream ends without an answer, and
+    /// the other computer asks again on a new one.
     pub fn answer(
         &self,
         r: &mut dyn Read,
@@ -397,6 +399,7 @@ impl Share {
             };
             let access = match allowed() {
                 Ok(a) => a,
+                Err(Fault::Offline(_)) => return Err(io::ErrorKind::ConnectionAborted.into()),
                 Err(f) => return send(w, &Response::Error(f)),
             };
             let write = access == Access::Write;
@@ -456,8 +459,10 @@ impl Share {
         loop {
             // The time is only to look if the client is still there. It sends nothing.
             let n = self.feed.wait(epoch, since, Duration::from_secs(if first { 0 } else { 5 }));
-            if let Err(f) = allowed() {
-                return send(w, &Response::Error(f));
+            match allowed() {
+                Ok(_) => {}
+                Err(Fault::Offline(_)) => return Err(io::ErrorKind::ConnectionAborted.into()),
+                Err(f) => return send(w, &Response::Error(f)),
             }
             if first || n.epoch != epoch || n.next != since {
                 (epoch, since, first) = (n.epoch, n.next, false);

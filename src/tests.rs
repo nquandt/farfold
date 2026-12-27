@@ -605,6 +605,59 @@ fn the_page_of_the_server_opens_its_files() {
     assert_eq!((ask(&new, "status", Value::Null).0.as_str(), ask(&a, "status", Value::Null).0.as_str(), ask(&b, "status", Value::Null).0.as_str()), ("200", "403", "403"));
 }
 
+/// A share gets another folder, and a computer is still connected. Nothing may go to the old folder,
+/// and the computer must see the files of the new one.
+#[test]
+fn a_share_that_moves_to_another_folder() {
+    let m = Mesh::new();
+    let key = iroh::SecretKey::generate();
+    m.link(&key, "cloud").pair(&m.invite("cloud", 1), "a".into()).unwrap();
+    let store = crate::store::Store::open(&m.t.path().join("copies"), None).unwrap();
+    let local = crate::local::Local::open(&m.t.path().join("local"), store.shelf(&[7; 32])).unwrap();
+    let vfs = Vfs::start(Remote::connect(m.link(&key, "cloud")).unwrap().0, Some(local));
+    let names = || { let mut l: Vec<_> = vfs.list("").unwrap().iter().map(|e| e.name.clone()).collect(); l.sort(); l };
+    assert_eq!(names(), ["f"]);
+    // Many connections wait for the next use, and one file is in the middle of a change.
+    std::thread::scope(|t| (0..8).for_each(|_| drop(t.spawn(|| vfs.remote().stat("f").unwrap()))));
+    let (half, _) = vfs.create("half", false).unwrap();
+    half.write(&vfs, None, &[1; 700_000]).unwrap();
+    let new = m.t.path().join("new");
+    fs::create_dir(&new).unwrap();
+    fs::write(new.join("g"), "new").unwrap();
+    m.dir().change_server(|s| { s.shares.insert("cloud".into(), state::Folder::new(new.clone())); Ok(()) }).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    half.write(&vfs, None, &[2; 700_000]).unwrap();
+    vfs.close(&half).unwrap();
+    std::thread::scope(|t| {
+        for i in 0..8 {
+            let vfs = &vfs;
+            t.spawn(move || {
+                for k in 0..5 {
+                    let (e, _) = vfs.create(&format!("n{i}{k}"), false).unwrap();
+                    e.write(vfs, None, &[i as u8; 300_000]).unwrap();
+                    vfs.close(&e).unwrap();
+                }
+            });
+        }
+    });
+    let end = Instant::now() + Duration::from_secs(20);
+    let good = || (0..8).all(|i| (0..5).all(|k| fs::read(new.join(format!("n{i}{k}"))).is_ok_and(|b| b == [i as u8; 300_000])))
+        && fs::read(new.join("half")).is_ok_and(|b| b == [[1u8; 700_000], [2; 700_000]].concat());
+    while !good() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(good(), "in the new folder: {:?}", fs::read_dir(&new).unwrap().map(|e| { let e = e.unwrap(); (e.file_name(), e.metadata().unwrap().len()) }).collect::<Vec<_>>());
+    let old: Vec<_> = fs::read_dir(m.t.path().join("cloud")).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n != ".farfold" && n != "f" && n != "half").collect();
+    assert!(old.is_empty(), "in the old folder: {old:?}");
+    // And the news come from the new folder.
+    fs::write(new.join("late"), "x").unwrap();
+    while !names().contains(&"late".to_string()) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let l = names();
+    assert!(l.contains(&"g".into()) && l.contains(&"late".into()) && !l.contains(&"f".into()), "{l:?}");
+}
+
 /// The page of a computer that shares: who has access. It has its own door, with the same rules.
 #[test]
 fn the_page_of_the_shares() {
