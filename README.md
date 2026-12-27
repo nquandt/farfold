@@ -32,7 +32,10 @@ Windows 10 or 11 (64-bit), in PowerShell:
 irm https://github.com/nquandt/farfold/releases/latest/download/install.ps1 | iex
 ```
 
-No driver is necessary on a Mac or on Windows. The programs have no paid signature, so Windows or macOS can show a warning.
+On Windows this also installs the driver [WinFsp](https://github.com/winfsp/winfsp). A Mac needs no driver. To do without it on Windows, start
+`$env:FARFOLD_NO_DRIVER = '1'` first: the drives are then folders like those of OneDrive, and a file downloads completely when a program needs all of it.
+
+The programs have no paid signature, so Windows or macOS can show a warning.
 To install a new version, start the same line again. To remove farfold: `farfold service uninstall`.
 
 ## Use
@@ -57,15 +60,22 @@ The page with files, previews and settings is always at http://127.0.0.1:7447 (o
 
 `farfold --help` shows all commands.
 
-## Licence
-
-The source of farfold is not public. There is no warranty of any kind.
-The software inside it and its licences: [THIRD-PARTY.txt](THIRD-PARTY.txt)
-
 ## Good to know
 
-- On Windows, the drives are folders like those of OneDrive. A file downloads completely when a program needs all of it.
 - Windows and Mac computers can open drives, but not share folders yet.
 - When two computers change the same file at the same time, both versions stay.
 - The files on the computer that shares them are normal files. A password for a drive is a lock, not an encryption of these files.
 - Computers find each other through public servers of [n0](https://n0.computer). These see keys, IP addresses and the amount of data, not the contents.
+- [docs/details.md](docs/details.md) says how it works, and what it cannot do.
+
+## Build
+
+With a current Rust: `cargo build --release` on Linux or a Mac. On Windows `cargo build --release --features winfsp`, which also needs
+`libclang` (set `LIBCLANG_PATH`). `cargo test` needs Linux with FUSE. `install/` has the scripts for a release.
+
+## Licence
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as you like. There is no warranty of any kind.
+
+The programs contain other software with its own licences: `THIRD-PARTY.txt` in each release. The program for Windows uses
+WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp), through a library with the LGPL-3.0.

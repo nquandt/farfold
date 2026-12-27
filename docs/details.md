@@ -1,0 +1,62 @@
+# How farfold works
+
+On the computer that has the folders (Linux):
+
+```
+sudo farfold service install --user <who can read the files>
+sudo farfold share /srv/files --name files
+sudo farfold share /srv/taxes --name taxes --private   # only for computers that you name
+sudo farfold password taxes           # and each computer needs a password for it
+sudo farfold invite                   # prints the line for one more computer
+sudo farfold devices
+sudo farfold allow <computer> taxes write
+sudo farfold remove <computer>
+sudo farfold ui                       # the page: shares, space, computers with access, invites
+```
+
+On the other computers:
+
+```
+farfold service install          # Windows: as administrator, also for `join` and `use`
+farfold join farfold2_...        # asks for the folder (~/share), the space, and which drives
+farfold drives                   # all drives that this computer can open
+farfold use music                # open one more. --at G: gives it a letter
+farfold unlock taxes             # and `lock`
+farfold keep ~/share/files/work  # always on this computer. `unkeep`, `space 100`
+farfold ui                       # the page: files, old versions, deleted files, settings
+farfold status
+```
+
+`install/` has one-line installers. `install/pack.sh` puts them and the programs in one folder for a web server.
+
+- Each drive is a folder in `~/share`, and shows all its files. Only the files that you open come to this computer. They stay in an encrypted store, 10% of the disk and 50 GB at most, and the ones that nobody uses go first.
+- Without the server, all files that are on this computer still open, and changes wait here. They go to the server when it is back. If another computer changed the same file, both stay.
+- A new drive on the server comes to all computers that selected "all", without a new invite. Drives without access are not in the list, not even their names.
+- A drive with a password closes after 8 hours (`password --hours`), when farfold stops, and when you lock the screen (Windows, and Linux desktops that tell it to systemd, such as GNOME and KDE). Its local copies, lists and waiting changes are encrypted, with a secret that needs the password too. It also opens without the server, if this computer opened it before. After 5 wrong passwords, the server makes the computer wait. On the server itself, the files are normal files.
+- The page answers only on this computer (127.0.0.1), and needs a key that `farfold ui` gives it. A computer that only shares has its own page on port 7448. It is for that computer alone: from another one, use a tunnel, for example `ssh -L 7448:127.0.0.1:7448 <server>`, and a page password (`sudo farfold ui --password`). It has the same pages: files, deleted files, sharing, settings. A shared folder with a password opens there only with its password, for each browser. New folders to share must be next to one that is shared already.
+- The computers find each other by key, not by address, and the connection is encrypted ([iroh](https://www.iroh.computer)). On one network the data goes directly. For other places, farfold uses the public servers of n0. They can see keys, IP addresses and the amount of data, but not the contents.
+- An invite adds one computer. It works one time, for 24 hours. Only its hash is on the disk. `remove` works in less than a second, also for an open drive.
+- Keys and settings are in `/var/lib/farfold` (root), `~/.local/share/farfold` or `%LOCALAPPDATA%\farfold`. `--dir` or `FARFOLD_DIR` changes that. Keep a backup of `server.key`: without it, all computers must pair again.
+- The service opens the drives again after a restart. On Windows it runs from the start of the computer, for all its users. On Linux and macOS it runs from the login of the user.
+- When the network breaks, the first program waits about 10 seconds. After that, farfold knows it, and nothing waits.
+- On Windows, a folder is a link to `\\farfold\<name>`. Programs in the background do not index the files.
+- Windows writes the messages of the service to `C:\ProgramData\farfold\farfold.log`. Linux writes them to the journal.
+- `share-local`, and the addresses `tcp:<host>:<port>` and `mush:<machine>`, are for tests and for mush. That port has no login.
+- An invite lets the computer write. `invite --read-only` does not. `allow <computer> <share> read|write|none` changes it later.
+- A save goes to a hidden file first, and then takes the name in one step. Others see the old file or the new one, never a half. Large files (over 16 MB) that a program changes in the middle, and files that stay open after a save, change in their place.
+- When two computers change one file at the same time, both stay: `plan (from laptop, 2026-12-25 14.03).txt`. `status` tells it too.
+- Files that a program makes and deletes in one minute are not kept. Other old versions and deleted files stay 30 days in `.farfold` in the folder (`share --keep-days`). `farfold old cloud plan` shows them, and `farfold restore cloud <id>` brings one back. A program that saves often makes one old version in 10 minutes.
+- `README.md` and `readme.md` are one file, on all systems. The name keeps the letters that it got. On Linux, a rename that changes only the case needs two steps.
+- When a program gets an error in the middle of a write, for example in a long outage, its half of the file never replaces the old one.
+- On a full disk, the oldest old versions go before their 30 days.
+- A normal save does not wait for the disk of the server. It is there about 5 seconds later. `fsync` waits.
+- Locks between computers do not exist. Links, owners and permissions of Linux do not exist, only `chmod +x`.
+- The kernel keeps all paths in the folder (`openat2`). Links, pipes, sockets and devices are not shown.
+- Each file has a version. A read names the version that it wants. A save compares it too.
+- A change on the sharing computer shows after about 1 to 2 seconds.
+- Do not run `serve` with the systemd options `DynamicUser` or `RestrictSUIDSGID`: they block `openat2`, and then every request fails.
+- On Windows, farfold uses [WinFsp](https://github.com/winfsp/winfsp) (WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos) if it is there. Without it, drives are folders with the Cloud Files of Windows, as OneDrive does.
+
+- On a Mac, farfold is a file server only for this Mac (NFS), so it needs no driver. The mark of a download, tags and other extra data of macOS (`._*`, `.DS_Store`) stay in the memory of the Mac until the drive closes. They never get to the server, and files with such names from other computers do not show on a Mac. `fsync` on a Mac waits for the server, but not for its disk. There is no Trash on the drive: Finder deletes at once, and `farfold old` still has the file. The messages of the service are in `~/Library/Logs/farfold.log`.
+
+Not there yet: previews in the Windows Explorer and in Finder.

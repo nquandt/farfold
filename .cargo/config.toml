@@ -1,0 +1,10 @@
+# The portable build for servers: clang compiles the C part of `ring`, so no musl-gcc is necessary.
+[env]
+CC_x86_64_unknown_linux_musl = "clang"
+AR_x86_64_unknown_linux_musl = "ar"
+# SQLite must not ask for open64 and so on: musl does not have them, its files are always large.
+CFLAGS_x86_64_unknown_linux_musl = "-DSQLITE_DISABLE_LFS"
+
+# A clean Windows does not have the C library of Visual Studio.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
