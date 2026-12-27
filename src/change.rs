@@ -45,12 +45,18 @@ pub struct Changes {
     /// How many times `store` began, and how the last one ended.
     stores: AtomicU64,
     stored: Mutex<Option<Fault>>,
+    /// When `tend` did it the last time.
+    tended: Mutex<Option<Instant>>,
 }
 impl Changes {
     pub fn forget_done(&self) {
         self.done.lock().unwrap().clear();
     }
 }
+
+/// How often the changes go to the disk, if nobody asks for it. On cloud storage, each time is an
+/// upload. `tend` comes every 5 seconds, so it can be a little later.
+const STORE: Duration = Duration::from_secs(14);
 
 /// The last save of a path.
 pub struct Last {
@@ -921,8 +927,13 @@ impl Share {
     pub fn tend(&self) {
         self.refresh();
         self.spread_rest();
-        if self.changes.dirty.swap(false, Ordering::Relaxed)
-            && let Err(e) = self.store()
+        let due = self.changes.tended.lock().unwrap().is_none_or(|t| t.elapsed() >= STORE);
+        if due
+            && self.changes.dirty.swap(false, Ordering::Relaxed)
+            && let Err(e) = {
+                *self.changes.tended.lock().unwrap() = Some(Instant::now());
+                self.store()
+            }
         {
             log!("{}: the disk did not store everything: {e}. Trying again", self.name);
             self.changes.dirty.store(true, Ordering::Relaxed);
