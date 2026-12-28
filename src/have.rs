@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 const PATIENCE: Duration = Duration::from_secs(25);
 
 pub fn run(dir: &Dir, what: &[PathBuf], new: bool) -> Result<()> {
-    let c = dir.client()?;
+    let c = control::drives(dir)?.0;
     let drives: Vec<(String, PathBuf)> = c.shares.keys().filter_map(|n| Some((n.clone(), c.at(n)?))).collect();
     if drives.is_empty() {
         bail!("this computer has no drives");
@@ -75,7 +75,13 @@ pub fn run(dir: &Dir, what: &[PathBuf], new: bool) -> Result<()> {
                 }]
             } else {
                 none += 1;
-                is(How::Name).map(|x| format!("another file with this name: {}", x.0.display())).collect()
+                // Names such as README.md are everywhere.
+                let (all, most) = (is(How::Name).count(), 2);
+                let mut l: Vec<_> = is(How::Name).take(most).map(|x| format!("another file with this name: {}", x.0.display())).collect();
+                if all > most {
+                    l.push("and more with this name".into());
+                }
+                l
             };
             let word = if is(How::Here).next().is_some() { "yes" } else if old.is_some() { "old" } else { "no" };
             if new {

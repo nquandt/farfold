@@ -2791,4 +2791,8 @@ fn a_computer_asks_if_a_file_is_there() {
     let v = crate::control::call(&t.dirs[1], "have", &serde_json::json!({ "drive": "cloud", "files": [want("x", b"newer\n")] })).unwrap();
     let f: Vec<Vec<crate::proto::Found>> = serde_json::from_value(v["found"].clone()).unwrap();
     assert!(f[0].iter().any(|f| f.how == How::Here));
+    // Without the right to read the files of the service, as on Windows.
+    let (c, _) = crate::control::drives(&t.dirs[1]).unwrap();
+    let less = crate::control::seen(&crate::control::call(&t.dirs[1], "status", &serde_json::Value::Null).unwrap()).unwrap();
+    assert!(less.0.at("cloud") == c.at("cloud") && less.0.shares["cloud"].seal.is_none() && less.1.drives.contains_key("cloud"));
 }

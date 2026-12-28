@@ -868,6 +868,35 @@ pub fn address(dir: &Dir) -> Result<String> {
 }
 
 /// Asks the running service.
+/// The drives of this computer, and how they are. On Windows, only administrators can read the files of
+/// the service, because keys are in them. The service tells the person of this computer the rest.
+pub fn drives(dir: &Dir) -> Result<(state::Client, agent::Status)> {
+    match dir.client() {
+        Ok(c) => return Ok((c, dir.read(agent::STATUS)?)),
+        Err(e) if !cfg!(windows) => return Err(e),
+        Err(_) => {}
+    }
+    seen(&call(dir, "status", &Value::Null)?)
+}
+
+pub(crate) fn seen(v: &Value) -> Result<(state::Client, agent::Status)> {
+    let mut c = state::Client { parent: serde_json::from_value(v["parent"].clone())?, ..Default::default() };
+    let mut s = agent::Status { copies: serde_json::from_value(v["copies"].clone())?, tight: v["tight"] == true, ..Default::default() };
+    for d in v["drives"].as_array().context("the service gave no list of drives")? {
+        let text = |k: &str| d[k].as_str().context("the answer of the service is wrong");
+        let mut r = state::Remote::new(text("server")?.parse()?, text("share")?, serde_json::from_value(d["at"].clone())?);
+        (r.keep, r.locked) = (serde_json::from_value(d["keep"].clone())?, d["locked"] == true);
+        if !d["status"].is_null() {
+            s.drives.insert(text("name")?.into(), serde_json::from_value(d["status"].clone())?);
+        }
+        c.shares.insert(text("name")?.into(), r);
+    }
+    for t in v["problems"].as_array().into_iter().flatten().filter_map(|t| t.as_str()) {
+        s.notices.push(crate::proto::Notice { id: String::new(), text: t.into() });
+    }
+    Ok((c, s))
+}
+
 pub fn call(dir: &Dir, what: &str, q: &Value) -> Result<Value> {
     call_at(dir, FILE, what, q)
 }

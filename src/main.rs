@@ -139,14 +139,12 @@ enum Command {
     #[cfg(target_os = "linux")]
     Allow { device: String, share: String, access: String },
     /// Show old versions of files, and deleted files. The text is a part of the path
-    #[cfg(target_os = "linux")]
     Old {
         share: String,
         #[arg(default_value = "")]
         text: String,
     },
     /// Bring an old version back, next to the file that is there now
-    #[cfg(target_os = "linux")]
     Restore { share: String, id: String },
     /// Show the computers that have access to the shares of this one
     #[cfg(target_os = "linux")]
@@ -368,7 +366,7 @@ fn in_drive(c: &state::Client, path: &Path) -> Result<(String, String)> {
 
 /// `move` and `also`.
 fn move_all(dir: &Dir, what: &[PathBuf], to: &Path, also: bool) -> Result<()> {
-    let c = dir.client()?;
+    let c = control::drives(dir)?.0;
     let folder = to.is_dir();
     if what.len() > 1 && !folder {
         bail!("{} is not a folder", to.display());
@@ -397,7 +395,7 @@ fn tempfile_for(text: &str) -> Result<PathBuf> {
 
 fn stay_or_go(dir: &Dir, path: &Path, back: bool) -> Result<()> {
     std::fs::symlink_metadata(path).with_context(|| format!("cannot find {}", path.display()))?;
-    let (drive, p) = in_drive(&dir.client()?, path)?;
+    let (drive, p) = in_drive(&control::drives(dir)?.0, path)?;
     if p.is_empty() {
         bail!("select a file or a folder, not a drive");
     }
@@ -434,7 +432,7 @@ fn not_pushed(p: &Path) -> &'static str {
 
 /// The computer that shares has the list. The others only show what stays there.
 fn ignore_list(dir: &Dir, edit: bool, git: Option<String>) -> Result<()> {
-    let c = dir.client()?;
+    let c = control::drives(dir)?.0;
     #[cfg(target_os = "linux")]
     if c.shares.is_empty() || !dir.server()?.shares.is_empty() {
         let file = dir.path(IGNORE);
@@ -535,6 +533,27 @@ fn way(dir: &Dir, share: &str) -> Result<Way> {
 fn open_share(dir: &Dir, name: &str) -> Result<server::Share> {
     let f = dir.server()?.shares.remove(name).with_context(|| format!("no share has the name {name:?}"))?;
     server::Share::new(&f.folder, Some(name.into())).and_then(|s| s.on_disk(f.disk.clone()))
+}
+
+/// The old versions of a share of this computer, or of a drive that it has from another one.
+fn old(dir: &Dir, name: &str) -> Result<Vec<proto::Old>> {
+    #[cfg(target_os = "linux")]
+    if dir.server()?.shares.contains_key(name) {
+        return Ok(open_share(dir, name)?.old()?);
+    }
+    let mut all: Vec<proto::Old> = serde_json::from_value(control::call(dir, "old", &serde_json::json!({ "drive": name, "path": "" }))?["old"].clone())?;
+    // The newest at the end, as on the server.
+    all.reverse();
+    Ok(all)
+}
+fn restore(dir: &Dir, name: &str, id: &str) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    if dir.server()?.shares.contains_key(name) {
+        return Ok(open_share(dir, name)?.restore(id)?.escape_debug().to_string());
+    }
+    let path = control::call(dir, "restore", &serde_json::json!({ "drive": name, "id": id }))?["path"].as_str().unwrap_or_default().to_string();
+    let c = control::drives(dir)?.0;
+    Ok(c.at(name).map_or(path.clone(), |at| below(&at, &path).display().to_string()))
 }
 
 fn vfs(w: &Way) -> Result<(Arc<vfs::Vfs>, String)> {
@@ -672,17 +691,15 @@ fn run() -> Result<()> {
             println!("done");
             Ok(())
         }
-        #[cfg(target_os = "linux")]
         Command::Old { share, text } => {
-            let all = open_share(&dir, &share)?.old().map_err(anyhow::Error::from)?;
+            let all = old(&dir, &share)?;
             for o in all.iter().filter(|o| o.path.contains(&text)) {
                 println!("{:<20} {} UTC  {:<10} {:>12}  {}  (by {})", o.id, state::day(o.time), o.why, o.size, o.path.escape_debug(), o.by);
             }
             Ok(())
         }
-        #[cfg(target_os = "linux")]
         Command::Restore { share, id } => {
-            println!("It is at {}", open_share(&dir, &share)?.restore(&id).map_err(anyhow::Error::from)?.escape_debug());
+            println!("It is at {}", restore(&dir, &share, &id)?);
             Ok(())
         }
         Command::Join { invite, folder, space, drives } => join(&dir, &invite, folder, space, drives),
@@ -1054,11 +1071,11 @@ const SLOW: &str = "SLOW: files go through a relay on the internet. farfold look
 fn status(dir: &Dir) -> Result<()> {
     use net::Now;
     let running = |what| dir.only_one(what).is_err();
-    let c = dir.client()?;
+    let (c, now) = control::drives(dir)?;
     if !c.shares.is_empty() {
         let runs = running("client");
         println!("Drives{}", if runs { "" } else { "  (farfold does not run: farfold service install)" });
-        let mut s: agent::Status = if runs { dir.read(agent::STATUS)? } else { Default::default() };
+        let mut s = if runs { now } else { Default::default() };
         for n in c.shares.keys() {
             let at = c.at(n).map(|a| a.display().to_string()).unwrap_or_default();
             let mut notes = vec![];
@@ -1113,6 +1130,10 @@ fn status(dir: &Dir) -> Result<()> {
                 println!("      ! The disk of this computer is nearly full. farfold keeps at most 1 GB of copies here");
             }
         }
+    }
+    // Only Linux has shares.
+    if cfg!(windows) {
+        return Ok(());
     }
     let s = dir.server()?;
     if !s.shares.is_empty() {
