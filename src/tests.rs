@@ -2750,6 +2750,14 @@ fn the_server_knows_what_it_has() {
     is(&s, "x", "three", &[("two", How::Changed)]);
     fs::remove_file(real.join("two")).unwrap();
     is(&s, "x", "four4", &[("two", How::Deleted)]);
+    // A restart does not forget that a copy is necessary.
+    soon(|| real.join(".farfold/index.db").exists());
+    std::thread::sleep(Duration::from_secs(4));
+    drop(s);
+    std::thread::sleep(Duration::from_secs(3));
+    fs::remove_file(real.join(".farfold/index.db")).unwrap();
+    let s = open(&real, &db);
+    is(&s, "x", "four4", &[("two", How::Deleted)]);
     // The copy in the share is enough for another server, also for what happened while it was off.
     soon(|| real.join(".farfold/index.db").exists());
     std::thread::sleep(Duration::from_secs(4));

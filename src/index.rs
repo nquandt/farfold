@@ -102,7 +102,8 @@ impl Index {
                 Self::base(&file)?
             }
         };
-        Ok(Index { db: Mutex::new(db), file, new: AtomicBool::new(false), seen: AtomicBool::new(false), news: AtomicBool::new(true) })
+        // It can have changes from before a restart that the copy does not have.
+        Ok(Index { db: Mutex::new(db), file, new: AtomicBool::new(true), seen: AtomicBool::new(false), news: AtomicBool::new(true) })
     }
 
     fn base(file: &Path) -> Result<Connection> {
@@ -444,7 +445,8 @@ fn follow(weak: &Weak<Share>, index: &Index) {
     let mut paths = BTreeSet::from([String::new()]);
     let (mut first, mut last) = (Instant::now(), Instant::now());
     let (mut busy, mut old) = (true, true);
-    let mut copied = Instant::now();
+    // None: there is no copy yet, so make it when all files are read.
+    let mut copied = weak.upgrade().filter(|s| s.root().meta_in(&join(OWN, COPY)).is_ok()).map(|_| Instant::now());
     let mut told = String::new();
     while let Some(s) = weak.upgrade() {
         let news = s.feed.wait(epoch, since, if busy { Duration::ZERO } else { Duration::from_millis(500) });
@@ -482,8 +484,8 @@ fn follow(weak: &Weak<Share>, index: &Index) {
                 index.read_old(&s)?;
             }
             let wait = if index.size() > LARGE { SELDOM } else { OFTEN };
-            if copied.elapsed() > wait && !s.stuck() && index.new.swap(false, Ordering::Relaxed) {
-                copied = Instant::now();
+            if copied.is_none_or(|t| t.elapsed() > wait) && !s.stuck() && index.new.swap(false, Ordering::Relaxed) {
+                copied = Some(Instant::now());
                 index.copy(&s).inspect_err(|_| index.new.store(true, Ordering::Relaxed)).context("cannot put a copy of the index in the drive")?;
             }
             Ok(false)
